@@ -1,0 +1,3 @@
+Cairo font — Copyright The Cairo Project Authors.
+Licensed under the SIL Open Font License, Version 1.1.
+Roboto-Regular.ttf — Copyright Google, Apache License 2.0.
