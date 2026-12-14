@@ -120,6 +120,11 @@ object ProjectOps {
         val rightBeats = clip.beatsMs.filter { it > rightOffset }
             .map { it - rightOffset }.toMutableList()
 
+        // حدود مصدر البقايا الدقيقة قبل التطبيع: normalize يقصّ
+        // trimStartMs عند sourceDurationMs-100 فيوسّع باقياً أيمن
+        // قصيراً (حذف 0..950 من 1000 كان يترك 900..1000 بدل
+        // 950..1000). تُعاد الحدود الدقيقة بعد التطبيع
+        val exactRemainders = mutableListOf<Triple<AudioClip, Long, Long>>()
         when {
             leftLen <= 0L && rightLen <= 0L -> {
                 project.audioClips.remove(clip)
@@ -130,6 +135,9 @@ object ProjectOps {
                 clip.fadeOutMs = 0L
                 clip.keyframes = leftKeyframes
                 clip.beatsMs = leftBeats
+                exactRemainders += Triple(
+                    clip, clip.trimStartMs, clip.trimEndMs
+                )
             }
             leftLen <= 0L -> {
                 // باقٍ أيمن فقط يلتصق ببداية الكتلة الأصلية
@@ -137,6 +145,9 @@ object ProjectOps {
                 clip.fadeInMs = 0L
                 clip.keyframes = rightKeyframes
                 clip.beatsMs = rightBeats
+                exactRemainders += Triple(
+                    clip, clip.trimStartMs, clip.trimEndMs
+                )
             }
             else -> {
                 val right = clip.copy(
@@ -151,11 +162,30 @@ object ProjectOps {
                 clip.fadeOutMs = 0L
                 clip.keyframes = leftKeyframes
                 clip.beatsMs = leftBeats
+                exactRemainders += Triple(
+                    clip, clip.trimStartMs, clip.trimEndMs
+                )
+                exactRemainders += Triple(
+                    right, right.trimStartMs, right.trimEndMs
+                )
                 val idx = project.audioClips.indexOf(clip)
                 project.audioClips.add(idx + 1, right)
             }
         }
         project.normalize()
+        for ((remainder, exactStart, exactEnd) in exactRemainders) {
+            if (project.audioClips.none { it === remainder }) continue
+            remainder.trimStartMs = exactStart
+            remainder.trimEndMs = exactEnd
+            // إزاحات قُصّت/قُبلت على مدة موسّعة بالتطبيع تعود
+            // لحدود الباقي الدقيق
+            remainder.keyframes = remainder.keyframes
+                .filter { it.offsetMs in 0..remainder.durationMs }
+                .toMutableList()
+            remainder.beatsMs = remainder.beatsMs
+                .filter { it in 0..remainder.durationMs }
+                .toMutableList()
+        }
         return true
     }
 
@@ -171,10 +201,16 @@ object ProjectOps {
         val minStart = clip.startMs - clip.trimStartMs
         val maxEnd = clip.endMs + (clip.sourceDurationMs - sourceEnd)
         val minAllowedStart = max(0L, minStart)
-        val maxAllowedStart = clip.endMs - MIN_CLIP_MS
-        // كتلة أقصر من MIN_CLIP_MS بلا مجال بداية صالح: coerceIn
-        // بمدى فارغ كان يرمي IllegalArgumentException من معالج
-        // لمس حواف القص فينهار التطبيق. تبقى الكتلة كما هي
+        // حدّ البداية من النهاية المطلوبة مقيّدة بالمصدر المتاح لا
+        // من نهاية الكتلة القديمة: بقية قصيرة (50ms) نهايتها القديمة
+        // كانت تجعل maxAllowedStart قبل minAllowedStart فتُرفض حتى
+        // وهي قابلة للنمو يميناً لحدّ المصدر. طلب لا يبلغ MIN_CLIP_MS
+        // حتى بأقصى نمو ممكن يبقى مرفوضاً كما كان
+        val boundedEnd = minOf(newEndMs, maxEnd)
+        val maxAllowedStart = boundedEnd - MIN_CLIP_MS
+        // كتلة بلا مجال بداية صالح: coerceIn بمدى فارغ كان يرمي
+        // IllegalArgumentException من معالج لمس حواف القص فينهار
+        // التطبيق. تبقى الكتلة كما هي
         if (maxAllowedStart < minAllowedStart) return false
         var start = newStartMs.coerceIn(minAllowedStart, maxAllowedStart)
         var end = newEndMs.coerceIn(start + MIN_CLIP_MS, max(maxEnd, start + MIN_CLIP_MS))

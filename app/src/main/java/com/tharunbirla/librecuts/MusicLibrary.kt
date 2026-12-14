@@ -74,9 +74,17 @@ object MusicLibraryStore {
 
     private const val DIR_NAME = "music_library"
     private const val INDEX_NAME = "index.json"
-    // أسماء محذوفة من المكتبة وبقي ملفها لمرجع مشروع: لا
-    // تُتبنّى مجدداً إن تلف الفهرس وأُعيد بناؤه من الملفات
+    // أسماء محذوفة من المكتبة وبقي ملفها مؤجلاً (الاسم + وقت
+    // الحذف): لا تُتبنّى مجدداً إن تلف الفهرس وأُعيد بناؤه
     private const val DELETED_NAME = ".deleted_names"
+    // مهلة قبل الحذف الفعلي لملف محذوف من المكتبة: مرجع
+    // مشروع مفتوح لم يُحفظ بعد أو لقطة تراجع لا يظهران في
+    // JSON المسودات، فالحذف الفوري كان يدمّر بايتات قد
+    // يعود مرجعها عند حفظ/تراجع لاحق. بعد المهلة وبلا مرجع
+    // مسودة يُحذف فعلاً في list. حدّ صريح: تراجع/تحرير
+    // مفتوح بلا أي حفظ لأكثر من المهلة غير محمي، والملف
+    // يشغل مساحته طوالها
+    private const val DELETED_GRACE_MS = 30L * 24 * 60 * 60 * 1000
     private val lock = Any()
 
     private data class Entry(
@@ -159,32 +167,46 @@ object MusicLibraryStore {
     }
 
     /**
-     * ملفات حُذفت من المكتبة وبقيت لمرجع مسودة: إن زال المرجع
-     * (حُذفت المسودة/أُزيل الصوت منها) يُحذف الملف فعلاً هنا.
+     * ملفات حُذفت من المكتبة وبقيت مؤجلة: يُحذف الملف فعلاً
+     * هنا فقط إن انقضت مهلة [DELETED_GRACE_MS] وزال مرجع
+     * المسودة (حُذفت/أُزيل الصوت منها). علامة قديمة بلا وقت
+     * تُختم الآن فتبدأ مهلتها من أول رؤية بعد الترقية.
      */
     private fun pruneDeleted(context: Context, d: File, indexed: Set<String>) {
         val deleted = readDeleted(d)
         if (deleted.isEmpty()) return
-        val candidates = deleted.filter { it !in indexed }
-        if (candidates.isEmpty()) return
-        val referenced = draftReferencedNames(context, candidates.toSet())
+        val now = System.currentTimeMillis()
         var changed = false
-        for (name in candidates) {
-            if (name in referenced) continue
-            val f = File(d, name)
-            if (!f.exists() || f.delete()) {
-                deleted.remove(name); changed = true
+        for (name in deleted.keys.toList()) {
+            if ((deleted[name] ?: 0L) <= 0L) {
+                deleted[name] = now; changed = true
+            }
+        }
+        val candidates = deleted.entries
+            .filter { it.key !in indexed && now - it.value >= DELETED_GRACE_MS }
+            .map { it.key }
+        if (candidates.isNotEmpty()) {
+            val referenced = draftReferencedNames(context, candidates.toSet())
+            for (name in candidates) {
+                if (name in referenced) continue
+                val f = File(d, name)
+                if (!f.exists() || f.delete()) {
+                    deleted.remove(name); changed = true
+                }
             }
         }
         if (changed) writeDeleted(d, deleted)
     }
 
     /**
-     * يحذف العنصر من مكتبة التطبيق. الملف نفسه لا يُحذف ما
-     * دامت مسودة محفوظة تشير إليه (حذفه كان يُفشل تصدير
-     * المشروع)؛ يبقى خارج الفهرس ويُنظَّف في [list] متى زال
-     * المرجع. يعيد true إن حُذف شيء فعلاً، وfalse إن فشل
-     * التزام الفهرس فبقي العنصر كما هو.
+     * يحذف العنصر من مكتبة التطبيق: يخرج من الفهرس فوراً،
+     * لكن ملفه لا يُحذف فوراً أبداً — يبقى مؤجلاً بعلامة
+     * وقت ويُنظَّف في [list] بعد [DELETED_GRACE_MS] وبلا
+     * مرجع مسودة. فحص المسودات وحده لا يحمي تحريراً مفتوحاً
+     * لم يُحفظ بعد ولا لقطة تراجع، والتأجيل يحميهما طوال
+     * المهلة. يعيد true إن خرج العنصر (أو كان غائباً أصلاً)،
+     * وfalse إن فشل التزام الفهرس/علامة التأجيل فيعيد
+     * المستدعي المحاولة دون أن يمسّ مفضلة أو حالة أخرى.
      */
     fun delete(context: Context, pick: MusicPick): Boolean = synchronized(lock) {
         val d = dir(context)
@@ -194,19 +216,18 @@ object MusicLibraryStore {
         if (removedEntry && !writeIndex(d, entries)) {
             return@synchronized false
         }
-        if (file.exists() &&
-            draftReferencedNames(context, setOf(file.name)).isNotEmpty()
-        ) {
+        if (!file.exists()) {
+            // غائب أصلاً: الهدف متحقق، ونظّف علامة يتيمة إن وُجدت
             val deleted = readDeleted(d)
-            if (deleted.add(file.name)) writeDeleted(d, deleted)
-            return@synchronized removedEntry
+            if (deleted.remove(file.name) != null) writeDeleted(d, deleted)
+            return@synchronized true
         }
-        val deletedFile = if (file.exists()) file.delete() else false
-        if (deletedFile) {
-            val deleted = readDeleted(d)
-            if (deleted.remove(file.name)) writeDeleted(d, deleted)
+        val deleted = readDeleted(d)
+        if (file.name !in deleted) {
+            deleted[file.name] = System.currentTimeMillis()
+            if (!writeDeleted(d, deleted)) return@synchronized false
         }
-        removedEntry || deletedFile
+        true
     }
 
     /**
@@ -236,24 +257,35 @@ object MusicLibraryStore {
         return found
     }
 
-    private fun readDeleted(d: File): MutableSet<String> = try {
+    /** علامات المؤجلة: اسم الملف ← وقت حذفه من المكتبة (0 لعلامة قديمة بلا وقت). */
+    private fun readDeleted(d: File): MutableMap<String, Long> = try {
+        val map = mutableMapOf<String, Long>()
         File(d, DELETED_NAME).takeIf { it.isFile }
-            ?.readLines()?.map { it.trim() }
-            ?.filter { it.isNotEmpty() }?.toMutableSet()
-            ?: mutableSetOf()
+            ?.readLines()?.forEach { line ->
+                val parts = line.trim().split('\t')
+                val name = parts.firstOrNull().orEmpty()
+                if (name.isNotEmpty()) {
+                    map[name] = parts.getOrNull(1)?.toLongOrNull() ?: 0L
+                }
+            }
+        map
     } catch (e: Exception) {
-        mutableSetOf()
+        mutableMapOf()
     }
 
-    private fun writeDeleted(d: File, names: Set<String>) {
-        try {
-            val f = File(d, DELETED_NAME)
-            if (names.isEmpty()) f.delete()
-            else f.writeText(names.joinToString("\n"))
-        } catch (e: Exception) {
-            // فشل العلامة لا يُفشل الحذف؛ أقصاه عودة العنصر
-            // للمكتبة إن تلف الفهرس وأُعيد بناؤه لاحقاً
+    /** true إن التزمت العلامات فعلاً؛ فشلها يُفشل الحذف ليُعاد لا ليُعلن نجاحاً كاذباً. */
+    private fun writeDeleted(d: File, deleted: Map<String, Long>): Boolean = try {
+        val f = File(d, DELETED_NAME)
+        if (deleted.isEmpty()) {
+            !f.exists() || f.delete()
+        } else {
+            f.writeText(
+                deleted.entries.joinToString("\n") { "${it.key}\t${it.value}" }
+            )
+            true
         }
+    } catch (e: Exception) {
+        false
     }
 
     /** يغيّر الاسم المعروض فقط (اسم الملف على القرص ثابت). */
@@ -1547,27 +1579,34 @@ class MusicInsertSheet(
                 primaryText = "حذف",
                 primaryColor = COLOR_DANGER,
                 onPrimary = {
-                    if (playingKey == pick.uri.toString()) {
-                        stopPlayer()
-                        refreshPlayIcons()
-                    }
                     val deleted = MusicLibraryStore.delete(activity, pick)
-                    MusicFavoritesStore.remove(activity, pick.uri)
-                    favoritesCache = null
-                    // عيب 7.0: حذف مولّد محفوظ من «خاصتك» كان يترك
-                    // نجمته برتقالية في المؤثرات، ونقرها يُحيي المحذوف
-                    // ويعيد تفضيله بدل إلغائه — طهّر هويته المحفوظة
-                    val goneIds = generatedPicks.filterValues {
-                        it.uri == pick.uri
-                    }.keys
-                    goneIds.forEach {
-                        generatedPicks.remove(it)
-                        savedGeneratedIds.remove(it)
+                    if (!deleted) {
+                        // فشل قابل لإعادة المحاولة: الورقة تبقى
+                        // والمفضلة وحالة المولّد لا تُمسّ، وإلا
+                        // ضاعت نجمة عنصر ما زال في المكتبة
+                        toast("تعذّر الحذف، حاول مجدداً")
+                    } else {
+                        if (playingKey == pick.uri.toString()) {
+                            stopPlayer()
+                            refreshPlayIcons()
+                        }
+                        MusicFavoritesStore.remove(activity, pick.uri)
+                        favoritesCache = null
+                        // عيب 7.0: حذف مولّد محفوظ من «خاصتك» كان يترك
+                        // نجمته برتقالية في المؤثرات، ونقرها يُحيي المحذوف
+                        // ويعيد تفضيله بدل إلغائه — طهّر هويته المحفوظة
+                        val goneIds = generatedPicks.filterValues {
+                            it.uri == pick.uri
+                        }.keys
+                        goneIds.forEach {
+                            generatedPicks.remove(it)
+                            savedGeneratedIds.remove(it)
+                        }
+                        generatedFavorites = generatedFavorites - pick.uri.toString()
+                        dialog.dismiss()
+                        toast("حُذف من مكتبتك")
+                        onDone()
                     }
-                    generatedFavorites = generatedFavorites - pick.uri.toString()
-                    dialog.dismiss()
-                    toast(if (deleted) "حُذف من مكتبتك" else "الملف غير موجود أصلاً")
-                    onDone()
                 },
                 onCancel = { dialog.dismiss() }
             )

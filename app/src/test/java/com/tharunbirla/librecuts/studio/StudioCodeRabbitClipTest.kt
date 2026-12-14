@@ -141,7 +141,7 @@ class StudioCodeRabbitClipTest {
         }
         assertTrue(
             "maxError=$maxError",
-            maxError <= ClipMath.MAX_AUDIO_RAMP_ERROR_MS + 10.0
+            maxError <= ClipMath.MAX_AUDIO_RAMP_ERROR_MS
         )
         // سرعة ثابتة ومنحنى مسطّح: قطعة واحدة
         val constant = video(source = 10000).apply { speed = 2f }
@@ -203,6 +203,204 @@ class StudioCodeRabbitClipTest {
         val p2 = audioProject(clip2)
         assertTrue(ProjectOps.deleteAudioRange(p2, clip2.id, 1000, 5000))
         assertTrue(p2.audioClips.isEmpty())
+    }
+
+    @Test fun capacitySignalsAreDistinctFromOtherRejections() {
+        // سعة ممتلئة: تكرار/تقسيم صالح الموضع = CapacityFull،
+        // وموضع تقسيم غير صالح = Rejected ولو السعة ممتلئة،
+        // والأصل وانتقاله لا يُمسّان، وإشارة addClip ‏-1 باقية
+        val p = projectOf(StudioProject.MAX_CLIPS)
+        p.clips[0].transitionAfter = ClipTransition()
+        assertEquals(
+            ClipOpResult.CapacityFull(1, 0),
+            ClipOps.duplicateClipResult(p, p.clips[0].id)
+        )
+        assertNotNull(p.clips[0].transitionAfter)
+        assertEquals(
+            ClipOpResult.CapacityFull(1, 0),
+            ClipOps.splitClipResult(p, p.clips[0].id, 500)
+        )
+        assertEquals(
+            ClipOpResult.Rejected,
+            ClipOps.splitClipResult(p, p.clips[0].id, 50)
+        )
+        assertEquals(1000L, p.clips[0].durationMs)
+        assertEquals(-1, ClipOps.addClip(p, video("new"), p.clips[0].id))
+        // مقفل = Rejected لا سعة
+        p.clips[1].locked = true
+        assertEquals(
+            ClipOpResult.Rejected,
+            ClipOps.duplicateClipResult(p, p.clips[1].id)
+        )
+        // تجميد وسطي بـ511 يحتاج خانتين والمتاح واحدة؛ الحافة تنجح
+        val p2 = projectOf(StudioProject.MAX_CLIPS - 1)
+        val last = p2.clips.last()
+        val start = p2.clipStartMs(p2.clips.lastIndex)
+        assertEquals(
+            ClipOpResult.CapacityFull(2, 1),
+            ClipOps.freezeAtResult(p2, last.id, start + 500, 1000)
+        )
+        assertEquals(StudioProject.MAX_CLIPS - 1, p2.clips.size)
+        assertTrue(
+            ClipOps.freezeAtResult(p2, last.id, start, 1000)
+                is ClipOpResult.Success
+        )
+        assertEquals(StudioProject.MAX_CLIPS, p2.clips.size)
+    }
+
+    @Test fun preciseTrimExpandsOtherEdgeAtSourceBoundary() {
+        // نافذة 0..200 عند ×5 (40ms خط): قصّ البداية إلى 150 يتراجع
+        // بها لحدّ المصدر 0 وما يزال دون الحد، فيُوسَّع الطرف الآخر
+        // (النهاية) حتى تبلغ النافذة 100ms خط لا اعتماد 40ms
+        val clip = video(source = 10000).apply {
+            speed = 5f
+            trimEndMs = 200
+        }
+        val p = StudioProject(clips = mutableListOf(clip))
+        assertTrue(ClipOps.setTrim(p, clip.id, 150, 200))
+        assertEquals(0L, clip.trimStartMs)
+        assertEquals(500L, ClipMath.sourceLenMs(clip))
+        assertEquals(100L, clip.durationMs)
+        // مصدر كله دون الحد الزمني (200ms عند ×5 = 40ms خط): رفض
+        // بلا اعتماد وبلا نجاح كاذب، والمقطع كما هو
+        val tiny = video(source = 200).apply { speed = 5f }
+        val p2 = StudioProject(clips = mutableListOf(tiny))
+        assertFalse(ClipOps.setTrim(p2, tiny.id, 0, 100))
+        assertEquals(0L, tiny.trimStartMs)
+        assertEquals(200L, ClipMath.sourceLenMs(tiny))
+    }
+
+    @Test fun audioSegmentsAlignedAfterBoundaryQuantization() {
+        // منحدرات حادة وأطوال غير مستديرة: الانحراف المقاس على
+        // القطع المُصدَرة بحدود ملي صحيحة يبقى ضمن 40ms
+        val cases = listOf(
+            3000L to listOf(0.1f, 5f),
+            7777L to listOf(0.13f, 4.7f, 0.21f, 3.3f),
+            12345L to listOf(5f, 0.1f, 2.9f, 0.15f, 4.9f),
+            50000L to listOf(0.1f, 5f)
+        )
+        for ((len, speeds) in cases) {
+            val clip = video(source = len).apply {
+                speedPoints = ClipOps.curvePresetPoints(speeds)
+                    .toMutableList()
+            }
+            val segments = ClipMath.audioSegments(clip)
+            assertEquals(0L, segments.first().first)
+            assertEquals(len, segments.last().second)
+            var audioBefore = 0.0
+            var maxError = 0.0
+            for ((from, to, avg) in segments) {
+                var x = from.toDouble()
+                while (x <= to.toDouble()) {
+                    val audioAt = audioBefore + (x - from) / avg
+                    val videoAt = ClipMath.sourceToProjectMs(clip, x)
+                    maxError = maxOf(
+                        maxError, kotlin.math.abs(audioAt - videoAt)
+                    )
+                    x += 13.0
+                }
+                audioBefore += (to - from) / avg
+            }
+            assertTrue(
+                "len=$len maxError=$maxError",
+                maxError <= ClipMath.MAX_AUDIO_RAMP_ERROR_MS
+            )
+        }
+    }
+
+    @Test fun reversedTrimLimitsUsePlaybackEdges() {
+        // منحدر 0.1←5: بقاء رأس التشغيل (بطيء) يحتاج مصدراً قليلاً
+        // وبقاء ذيله (سريع) يحتاج كثيراً؛ لوحة القص تعكس الجهتين
+        // للمقطع المعكوس لأن بداية مصدره هي ذيل تشغيله
+        val clip = video(source = 10000).apply {
+            speedPoints = mutableListOf(
+                SpeedPoint(0f, 0.1f), SpeedPoint(1f, 5f)
+            )
+        }
+        assertTrue(ClipMath.minRetainedSourceMs(clip, false) < 50L)
+        assertTrue(ClipMath.minRetainedSourceMs(clip, true) > 400L)
+        val panel = listOf(
+            java.io.File(
+                "app/src/main/java/com/tharunbirla/librecuts/studio/ClipPanel.kt"
+            ),
+            java.io.File(
+                "../app/src/main/java/com/tharunbirla/librecuts/studio/ClipPanel.kt"
+            ),
+            java.io.File(
+                "src/main/java/com/tharunbirla/librecuts/studio/ClipPanel.kt"
+            )
+        ).firstOrNull { it.isFile }?.readText()
+        if (panel != null) {
+            assertTrue(panel.contains("fromStart = !clip.reversed"))
+            assertTrue(panel.contains("fromStart = clip.reversed"))
+            // مدة الكاميرا الأصلية تُستعاد قبل قصّها في إيماءة السرعة
+            val restore = panel.indexOf(
+                "clip.motion?.cameraDurationMs =\n                                speedGestureCameraDurationMs"
+            )
+            val clamp = panel.indexOf(
+                "MotionOps.clampCameraDuration(clip)", restore
+            )
+            assertTrue(restore >= 0 && clamp > restore)
+        }
+    }
+
+    @Test fun trimAudioShortRemainderCanGrow() {
+        // بقية 50ms ومصدر متاح يميناً: النمو إلى 500 ينجح بدل رفض
+        // حدّ بداية محسوب من النهاية القديمة القصيرة
+        val clip = AudioClip(
+            uri = "file:///m.mp3", name = "بقية",
+            sourceDurationMs = 1000, startMs = 0, trimEndMs = 50
+        )
+        val p = audioProject(clip)
+        assertTrue(ProjectOps.trimAudio(p, clip.id, 0, 500))
+        assertEquals(500L, clip.durationMs)
+        assertEquals(500L, clip.trimEndMs)
+        // طلب لا يبلغ الحد الأدنى يبقى مرفوضاً بلا تغيير
+        val clip2 = AudioClip(
+            uri = "file:///m.mp3", name = "بقية",
+            sourceDurationMs = 1000, startMs = 0, trimEndMs = 50
+        )
+        val p2 = audioProject(clip2)
+        assertFalse(ProjectOps.trimAudio(p2, clip2.id, 0, 100))
+        assertEquals(50L, clip2.durationMs)
+        // بقية عند نهاية المصدر تنمو يساراً ضمن المصدر السابق
+        val clip3 = AudioClip(
+            uri = "file:///m.mp3", name = "بقية",
+            sourceDurationMs = 1000, startMs = 500,
+            trimStartMs = 950
+        )
+        val p3 = audioProject(clip3)
+        assertTrue(ProjectOps.trimAudio(p3, clip3.id, 350, 550))
+        assertEquals(350L, clip3.startMs)
+        assertEquals(800L, clip3.trimStartMs)
+        assertEquals(200L, clip3.durationMs)
+    }
+
+    @Test fun deleteAudioRangeKeepsExactShortRemainder() {
+        // حذف 0..950 من 1000: الباقي 950..1000 بالضبط، لا يوسّعه
+        // تطبيع trimStartMs إلى 900..1000
+        val clip = AudioClip(
+            uri = "file:///m.mp3", name = "موسيقى",
+            sourceDurationMs = 1000, startMs = 0
+        )
+        val p = audioProject(clip)
+        assertTrue(ProjectOps.deleteAudioRange(p, clip.id, 0, 950))
+        assertEquals(1, p.audioClips.size)
+        assertEquals(950L, clip.trimStartMs)
+        assertEquals(50L, clip.durationMs)
+        // وباقٍ أيمن قصير بعد باقٍ أيسر أيضاً بحدّه الدقيق
+        val clip2 = AudioClip(
+            uri = "file:///m.mp3", name = "موسيقى",
+            sourceDurationMs = 1000, startMs = 0
+        )
+        val p2 = audioProject(clip2)
+        assertTrue(ProjectOps.deleteAudioRange(p2, clip2.id, 100, 950))
+        val sorted = p2.audioClips.sortedBy { it.startMs }
+        assertEquals(2, sorted.size)
+        assertEquals(100L, sorted[0].durationMs)
+        assertEquals(950L, sorted[1].trimStartMs)
+        assertEquals(50L, sorted[1].durationMs)
+        assertEquals(100L, sorted[1].startMs)
     }
 
     @Test fun trimAudioShorterThanMinimumDoesNotThrow() {

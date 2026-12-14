@@ -318,19 +318,27 @@ object ClipMath {
         }
         if (bounds.last() < len.toDouble()) bounds += len.toDouble()
         val result = mutableListOf<Triple<Long, Long, Double>>()
-        for (i in 0 until bounds.lastIndex) {
-            val start = kotlin.math.round(bounds[i]).toLong()
-                .coerceIn(0L, len)
-            val end = if (i == bounds.lastIndex - 1) len
-                else kotlin.math.round(bounds[i + 1]).toLong()
-                    .coerceIn(0L, len)
-            if (end <= start) continue
-            val segTime = segmentTime(
-                (end - start).toDouble(),
-                speedAtU(clip, start.toDouble() / len).toDouble(),
-                speedAtU(clip, end.toDouble() / len).toDouble()
-            )
+        // الحدود تُكمَّم لملي ثانية كاملة (atrim في التصدير)، والتكميم
+        // قد يزيح حداً فوق نقطة منحنى أو يوسّع قطعة كانت عند حدّ
+        // الخطأ تماماً. لذا لا يُكتفى بقياس ما قبل التكميم: كل قطعة
+        // مُصدَرة تُقاس ضد خريطة زمن الصورة الفعلية بعد التكميم،
+        // ومتوسطها من زمن الخريطة نفسه لا من سرعتي طرفيها، وتُشطر
+        // نصفين (بحدود ملي صحيحة) حتى ينحصر انحرافها الداخلي في
+        // [MAX_AUDIO_RAMP_ERROR_MS]. قطعة 1ms انحرافها ≤10ms حتماً
+        // (أبطأ سرعة 0.1) فالتقسيم ينتهي دائماً قبلها
+        fun emit(start: Long, end: Long) {
+            val segTime = sourceToProjectMs(clip, end.toDouble()) -
+                sourceToProjectMs(clip, start.toDouble())
             val avg = if (segTime > 0.0) (end - start) / segTime else 1.0
+            if (end - start > 1L &&
+                audioSegmentErrorMs(clip, start, end, avg) >
+                MAX_AUDIO_RAMP_ERROR_MS
+            ) {
+                val mid = start + (end - start) / 2L
+                emit(start, mid)
+                emit(mid, end)
+                return
+            }
             val prev = result.lastOrNull()
             if (prev != null && prev.second == start &&
                 kotlin.math.abs(prev.third - avg) <= 1e-6 * avg
@@ -341,7 +349,55 @@ object ClipMath {
                 result += Triple(start, end, avg)
             }
         }
+        for (i in 0 until bounds.lastIndex) {
+            val start = kotlin.math.round(bounds[i]).toLong()
+                .coerceIn(0L, len)
+            val end = if (i == bounds.lastIndex - 1) len
+                else kotlin.math.round(bounds[i + 1]).toLong()
+                    .coerceIn(0L, len)
+            if (end <= start) continue
+            emit(start, end)
+        }
         return result.ifEmpty { listOf(Triple(0L, len, 1.0)) }
+    }
+
+    /**
+     * أقصى انحراف (ms) بين زمن صوت قطعة atempo ثابتة [avg] على
+     * [start]..[end] (مسافة مصدر) وزمن الصورة الفعلي من
+     * [sourceToProjectMs]. الانحراف أقصاه عند كسور المنحنى داخل
+     * القطعة أو حيث السرعة اللحظية = [avg]، فيُقيَّم عندها كلها
+     * تحليلياً لا بعيّنات قد تفوّت القمة.
+     */
+    private fun audioSegmentErrorMs(
+        clip: VideoClip, start: Long, end: Long, avg: Double
+    ): Double {
+        val len = sourceLenMs(clip).toDouble()
+        if (len <= 0.0 || avg <= 0.0) return 0.0
+        val videoStart = sourceToProjectMs(clip, start.toDouble())
+        var maxError = 0.0
+        fun check(x: Double) {
+            if (x < start.toDouble() || x > end.toDouble()) return
+            val error = kotlin.math.abs(
+                (x - start) / avg -
+                    (sourceToProjectMs(clip, x) - videoStart)
+            )
+            if (error > maxError) maxError = error
+        }
+        check(start.toDouble())
+        check(end.toDouble())
+        val pts = curvePoints(clip)
+        for (i in 0 until pts.lastIndex) {
+            val x0 = pts[i].u.toDouble() * len
+            val x1 = pts[i + 1].u.toDouble() * len
+            check(x0)
+            check(x1)
+            val s0 = pts[i].speed.toDouble()
+            val s1 = pts[i + 1].speed.toDouble()
+            if (x1 > x0 && avg > minOf(s0, s1) && avg < maxOf(s0, s1)) {
+                check(x0 + (x1 - x0) * (avg - s0) / (s1 - s0))
+            }
+        }
+        return maxError
     }
 
     /**

@@ -1,6 +1,8 @@
 package com.tharunbirla.librecuts.studio
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -148,6 +150,10 @@ object StudioUi {
             layoutDirection = View.LAYOUT_DIRECTION_LTR
             progressTintList = android.content.res.ColorStateList.valueOf(ORANGE)
             thumbTintList = android.content.res.ColorStateList.valueOf(ORANGE)
+            // هوية المنزلق لاستعادة تركيزه إن أعاد onStop بناء
+            // اللوحة (منزلق السرعة مثلاً): النسخة الجديدة تحمل
+            // نفس الوسم فتتلقى التركيز للأسهم التالية
+            tag = "laqta-slider:$label"
             // أسهم لوحة المفاتيح/إمكانية الوصول تغيّر التقدم بـ
             // fromUser=true دون بدء/إنهاء لمس: بلا معاملة كاملة
             // يضيع التراجع وإعادة مزامنة المعاينة النهائية
@@ -159,7 +165,15 @@ object StudioUi {
                     if (touchTracking) {
                         onChange(progress)
                     } else {
+                        val bar = sb ?: return
+                        val hadFocus = bar.isFocused
                         onStart(); onChange(progress); onStop()
+                        // onStop قد يستبدل اللوحة كلها فيضيع
+                        // التركيز مع المنزلق القديم وتموت الأسهم
+                        // التالية: أعده للنسخة المعاد بناؤها
+                        if (hadFocus && (!bar.isAttachedToWindow || !bar.isFocused)) {
+                            restoreSliderFocus(bar, progress)
+                        }
                     }
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {
@@ -172,6 +186,39 @@ object StudioUi {
         }
         root.addView(seekBar)
         return SliderRow(root, seekBar, valueView)
+    }
+
+    /**
+     * بعد خطوة لوحة مفاتيح أعادت بناء اللوحة: ابحث في نافذة
+     * النشاط عن منزلق بنفس الوسم (مفضّلاً نفس الحد والتقدم)
+     * وأعد إليه التركيز. مؤجل لما بعد اكتمال إعادة البناء.
+     */
+    private fun restoreSliderFocus(old: SeekBar, progress: Int) {
+        val wantedTag = old.tag ?: return
+        val wantedMax = old.max
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            var ctx: Context? = old.context
+            while (ctx is ContextWrapper && ctx !is Activity) {
+                ctx = ctx.baseContext
+            }
+            val decor = (ctx as? Activity)?.window?.decorView ?: return@post
+            var fallback: SeekBar? = null
+            fun walk(view: View): SeekBar? {
+                if (view is SeekBar && view.tag == wantedTag && view.isEnabled) {
+                    if (view.max == wantedMax && view.progress == progress) {
+                        return view
+                    }
+                    if (fallback == null) fallback = view
+                }
+                if (view is ViewGroup) {
+                    for (i in 0 until view.childCount) {
+                        walk(view.getChildAt(i))?.let { return it }
+                    }
+                }
+                return null
+            }
+            (walk(decor) ?: fallback)?.requestFocus()
+        }
     }
 
     /** زر نصي حبة. */

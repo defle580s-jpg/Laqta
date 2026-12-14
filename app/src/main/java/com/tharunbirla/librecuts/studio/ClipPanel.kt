@@ -234,8 +234,13 @@ class ClipPanel(private val context: Context, private val host: Host) {
         // أصغر بقاء مصدر يبقي مدة الخط ≥ الحد الزمني بخريطة سرعة
         // الجزء الباقي: فرض 100ms مصدر كان يحبس مقطعاً بطيئاً
         // قصيراً (150ms عند ×0.1) فوق حدّه الزمني بكثير
-        val minSpanFromStart = ClipMath.minRetainedSourceMs(clip, true)
-        val minSpanFromEnd = ClipMath.minRetainedSourceMs(clip, false)
+        // الاتجاه بجهة التشغيل لا بجهة المصدر: قصّ بداية المصدر في
+        // مقطع معكوس يقصّ ذيل التشغيل (الباقي رأسه) والعكس، كما
+        // في setTrim/trimPlaybackSide؛ بلا عكس تبقى الجهتان كما هما
+        val minSpanFromStart =
+            ClipMath.minRetainedSourceMs(clip, fromStart = !clip.reversed)
+        val minSpanFromEnd =
+            ClipMath.minRetainedSourceMs(clip, fromStart = clip.reversed)
         // لقطة المقطع عند بدء إيماءة القص: كل تحديث يُشتق منها لا
         // من الحالة المعدّلة، فإعادة المنزلق لموضعه الأصلي قبل
         // الإفلات تستعيد الكي فريم التي تجاوزها السحب بدل فقدها
@@ -361,6 +366,11 @@ class ClipPanel(private val context: Context, private val host: Host) {
             // يركّب القياس على قياس سابق أثناء السحب
             var speedGestureDurationMs = clip.durationMs
             var speedGestureKeyframes: List<ClipKeyframe>? = null
+            // مدة الكاميرا الأصلية أيضاً: clampCameraDuration عند
+            // سرعة عالية يقصّها على مدة أقصر، وبلا استعادتها قبل
+            // كل تحديث لا تعود عند الرجوع لسرعة البداية
+            var speedGestureCameraDurationMs =
+                clip.motion?.cameraDurationMs ?: 0L
             column.addView(
                 StudioUi.sliderRow(
                     context, "سرعة المقطع", 1000, speedToProgress(clip.speed),
@@ -370,6 +380,8 @@ class ClipPanel(private val context: Context, private val host: Host) {
                         speedGestureDurationMs = clip.durationMs
                         speedGestureKeyframes = clip.motion?.keyframes
                             ?.map { it.copy() }
+                        speedGestureCameraDurationMs =
+                            clip.motion?.cameraDurationMs ?: 0L
                     },
                     onChange = { progress ->
                         clip.speed = progressToSpeed(progress)
@@ -377,6 +389,11 @@ class ClipPanel(private val context: Context, private val host: Host) {
                         if (originalKeyframes != null) {
                             clip.motion?.keyframes = originalKeyframes
                                 .map { it.copy() }.toMutableList()
+                            // استعد مدة الكاميرا الأصلية قبل القصّ:
+                            // عند ×2 تُقصّ على المدة الأقصر، وعند
+                            // الرجوع لسرعة البداية تعود كاملة
+                            clip.motion?.cameraDurationMs =
+                                speedGestureCameraDurationMs
                             MotionOps.scaleKeyframes(
                                 clip, speedGestureDurationMs, clip.durationMs
                             )

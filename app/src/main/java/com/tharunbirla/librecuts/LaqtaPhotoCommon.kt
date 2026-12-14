@@ -241,7 +241,10 @@ object LaqtaPhoto {
         var small = Bitmap.createScaledBitmap(src, smallW, smallH, true)
         repeat(2) {
             val up = Bitmap.createScaledBitmap(small, smallW * 2, smallH * 2, true)
-            if (up !== small) small.recycle()
+            // createScaledBitmap يعيد المصدر نفسه إن طابقت
+            // أبعاده الهدف: تدويره هنا يقتل صورة المستخدم
+            // قبل رسمها فوق الخلفية المموّهة
+            if (up !== small && small !== src) small.recycle()
             small = Bitmap.createScaledBitmap(up, smallW, smallH, true)
             if (small !== up) up.recycle()
         }
@@ -251,7 +254,7 @@ object LaqtaPhoto {
             Paint(Paint.FILTER_BITMAP_FLAG))
         // Slight darkening so the photo stands out.
         canvas.drawColor(Color.argb(70, 0, 0, 0))
-        small.recycle()
+        if (small !== src) small.recycle()
         return out
     }
 
@@ -299,7 +302,14 @@ object LaqtaPhoto {
             }
         }
         val resolver = ctx.contentResolver
-        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+        // insert قد يرمي IllegalArgumentException (قيم/مجلد
+        // مرفوض من المزوّد) بدل null: بلا مسكها ينهار الحفظ
+        // بدل رسالة الفشل التي يعرضها المستدعي عند null
+        val uri = try {
+            resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        } catch (e: IllegalArgumentException) {
+            null
+        } ?: return null
         return try {
             val out: OutputStream = resolver.openOutputStream(uri) ?: throw IllegalStateException("no stream")
             out.use {

@@ -36,6 +36,7 @@ import com.tharunbirla.librecuts.R
 import com.tharunbirla.librecuts.utils.AudioAnalyzer
 import com.tharunbirla.librecuts.utils.applyFullscreenEditorSetting
 import com.tharunbirla.librecuts.utils.AudioWaveformExtractor
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.launch
@@ -64,9 +65,8 @@ class StudioActivity :
         const val EXTRA_OPEN_DRAFTS = "OPEN_DRAFTS"
         const val EXTRA_OPEN_TEMPLATES = "OPEN_TEMPLATES"
         private const val REQ_RECORD = 914
-        // تصدير نجا من تدوير الشاشة ما زال يعمل: حارس على مستوى
-        // العملية يمنع تصديراً ثانياً متزامناً من النشاط الجديد
-        // (بلا إعادة ربط واجهة — حدّ معلن في حوار التقدم)
+        // حارس على مستوى العملية: إلغاء تصدير ما زال يفرّغ
+        // عمله خلفياً يمنع تصديراً ثانياً متزامناً من نشاط جديد
         @Volatile private var exportRunning = false
     }
 
@@ -474,6 +474,10 @@ class StudioActivity :
     private var pendingReRecordId: String? = null
     private var lastGutterRows = -1
     private var activeExporter: ExportEngine? = null
+    // مسودة حالية قيد الحذف (CodeRabbit ج2): تُعلَّم على الرئيسي
+    // قبل بدء الحذف فيكتم saveDraftNow حفظ دورة الحياة عنها
+    // حتى يُركَّب مشروع بديل، فلا يُحييها onPause أثناء الحذف
+    private var deletedProjectId: String? = null
     // حرّاس تكديس: نقر مزدوج سريع كان يفتح حوارين/ورقتين فوق بعض
     private var dialogOpen = false
     private var dialogSeq = 0
@@ -570,12 +574,21 @@ class StudioActivity :
             if (uri != null) writeSubtitlesToUri(uri)
         }
 
-    private fun takePersistable(uri: Uri) {
+    /** true إن ثبت منح دائم فعلاً (تحقق لا مجرد محاولة). */
+    private fun takePersistable(uri: Uri): Boolean {
         try {
             contentResolver.takePersistableUriPermission(
                 uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
             )
         } catch (e: Exception) { }
+        if (uri.authority == "media" ||
+            uri.authority?.startsWith(packageName) == true
+        ) return true
+        return try {
+            contentResolver.persistedUriPermissions.any {
+                it.uri == uri && it.isReadPermission
+            }
+        } catch (e: Exception) { false }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -664,13 +677,16 @@ class StudioActivity :
         }
         // مشاركة متعددة (5.6): كل العناصر مقاطع بترتيبها
         @Suppress("DEPRECATION")
+        // من مرسل خارجي: content فقط — file:// لا يُفحص
+        // بمساره المحلي بهوية لقطة (CodeRabbit ج2)
         val sharedUris = intent
             .getParcelableArrayListExtra<android.os.Parcelable>(
                 EXTRA_VIDEO_URIS
-            )?.filterIsInstance<Uri>().orEmpty()
+            )?.filterIsInstance<Uri>()
+            ?.filter { it.scheme == "content" }.orEmpty()
         if (sharedUris.size > 1) return projectFromUris(sharedUris)
-        val videoUri: Uri? = intent.getParcelableExtra(EXTRA_VIDEO_URI)
-            ?: intent.data
+        val videoUri: Uri? = (intent.getParcelableExtra(EXTRA_VIDEO_URI)
+            ?: intent.data)?.takeIf { it.scheme == "content" }
         if (videoUri != null) return projectFromUri(videoUri)
         return DraftStore.list(this).firstOrNull() ?: StudioProject(name = "مشروع جديد")
     }
@@ -714,13 +730,62 @@ class StudioActivity :
     }
 
     private fun startProjectFromUri(uri: Uri) {
-        saveDraftNow()
-        project = projectFromUri(uri)
-        undoStack.clear(); redoStack.clear()
-        selectedKind = "none"; selectedId = null
-        closePanel()
-        loadProjectIntoUi(0L)
-        saveDraftNow()
+        val fresh = projectFromUri(uri)
+        // لا تبديل قبل نجاح حفظ الحالي (CodeRabbit ج2 معماري):
+        // حفظ فاشل ثم تبديل كان يفقد أحدث التعديلات نهائياً
+        saveCurrentThen {
+            project = fresh
+            if (deletedProjectId != fresh.id) deletedProjectId = null
+            undoStack.clear(); redoStack.clear()
+            selectedKind = "none"; selectedId = null
+            closePanel()
+            loadProjectIntoUi(0L)
+            saveDraftNow()
+        }
+    }
+
+    /**
+     * حفظ الحالي وانتظار نتيجته قبل أي تبديل مشروع: عند
+     * الفشل يبقى المشروع الحي كما هو (لا فقد تعديلات) مع
+     * تنبيه، والمستخدم يعيد المحاولة. مشروع محذوف/فارغ غير
+     * محفوظ لا شيء يُحفظ عنه فيمرّ فوراً.
+     */
+    private fun saveCurrentThen(onSaved: () -> Unit) {
+        if (!::project.isInitialized ||
+            project.id == deletedProjectId
+        ) {
+            onSaved()
+            return
+        }
+        val empty = project.clips.isEmpty() &&
+            project.audioClips.isEmpty() &&
+            project.textItems.isEmpty() &&
+            project.overlayItems.isEmpty() &&
+            project.subtitleCues.isEmpty()
+        if (empty && !DraftStore.exists(this, project.id)) {
+            onSaved()
+            return
+        }
+        saveRunnable?.let { handler.removeCallbacks(it) }
+        val snapshotJson = DraftStore.toJson(project)
+        val snapshotId = project.id
+        val snapshotRevision = DraftStore.claimRevision(snapshotId)
+        lifecycleScope.launch(Dispatchers.IO) {
+            val ok = DraftStore.saveJson(
+                this@StudioActivity, snapshotId, snapshotJson,
+                snapshotRevision
+            )
+            withContext(Dispatchers.Main) {
+                if (ok) {
+                    onSaved()
+                } else {
+                    toast(
+                        "تعذّر حفظ المسودة الحالية — لم يُبدَّل " +
+                            "المشروع حتى لا تضيع تعديلاتك، حاول مجدداً"
+                    )
+                }
+            }
+        }
     }
 
     // ---------- بناء الواجهة ----------
@@ -3163,13 +3228,19 @@ class StudioActivity :
                     return
                 }
                 beginEdit()
+                val atCapacity =
+                    project.clips.size >= StudioProject.MAX_CLIPS
                 val right = ClipOps.splitClip(project, current.id, engine.positionMs)
                 if (right == null) {
                     val window = TransitionMath.windowAt(
                         project, engine.positionMs
                     )
                     toast(
-                        if (window != null &&
+                        if (atCapacity) {
+                            "بلغت حد المقاطع " +
+                                "(${StudioProject.MAX_CLIPS}) — " +
+                                "احذف مقطعاً قبل التقسيم"
+                        } else if (window != null &&
                             engine.positionMs > window.startMs
                         ) {
                             "لا تقسيم داخل نافذة انتقال — حرّك رأس التشغيل خارجها"
@@ -3192,12 +3263,24 @@ class StudioActivity :
                     return
                 }
                 beginEdit()
+                val atCapacity =
+                    project.clips.size >= StudioProject.MAX_CLIPS
                 val copy = ClipOps.duplicateClip(project, current.id)
                 if (copy != null) {
                     changedClips(reload = true, resyncPreview = false)
                     select("main", copy.id)
                     if (panelMode == "clip") showClipPanel(copy, seekIfOutside = false)
                     toast("كُرّر المقطع بعده مباشرة")
+                } else {
+                    toast(
+                        if (atCapacity) {
+                            "بلغت حد المقاطع " +
+                                "(${StudioProject.MAX_CLIPS}) — " +
+                                "احذف مقطعاً قبل التكرار"
+                        } else {
+                            "تعذّر تكرار المقطع"
+                        }
+                    )
                 }
                 endEdit()
             }
@@ -3244,9 +3327,29 @@ class StudioActivity :
                     return
                 }
                 beginEdit()
+                // سعة من المستدعي (CodeRabbit ج2): تجميد الوسط
+                // يضيف مقطعين (تجميد + بقية) والحافة مقطعاً
+                val freeSlots =
+                    StudioProject.MAX_CLIPS - project.clips.size
+                val atEdge = pos - start <= 100L ||
+                    start + current.durationMs - pos <= 100L
                 val freeze = ClipOps.freezeAt(project, current.id, pos)
                 if (freeze == null) {
-                    toast("لا تجميد داخل نافذة انتقال — حرّك رأس التشغيل خارجها")
+                    toast(
+                        when {
+                            freeSlots <= 0 ->
+                                "بلغت حد المقاطع " +
+                                    "(${StudioProject.MAX_CLIPS}) — " +
+                                    "احذف مقطعاً قبل التجميد"
+                            !atEdge && freeSlots < 2 ->
+                                "تجميد وسط المقطع يحتاج مقعدين " +
+                                    "شاغرين ولم يبقَ إلا واحد — " +
+                                    "احذف مقطعاً أو جمّد عند حافة"
+                            else ->
+                                "لا تجميد داخل نافذة انتقال — " +
+                                    "حرّك رأس التشغيل خارجها"
+                        }
+                    )
                 }
                 if (freeze != null) {
                     changedClips(reload = true, resyncPreview = false)
@@ -3309,8 +3412,9 @@ class StudioActivity :
         val wasEmpty = project.clips.isEmpty()
         toast("جارٍ إضافة المقاطع…")
         lifecycleScope.launch(Dispatchers.IO) {
+            var nonDurable = 0
             val clips = uris.map { uri ->
-                takePersistable(uri)
+                if (!takePersistable(uri)) nonDurable++
                 clipFromUri(uri)
             }
             withContext(Dispatchers.Main) {
@@ -3320,18 +3424,47 @@ class StudioActivity :
                 }
                 beginEdit()
                 var after = afterId
+                // عدّ الناجح فقط بفحص العدد قبل/بعد في
+                // المستدعي (CodeRabbit ج2): المرفوض بسقف
+                // المقاطع لا يُختار ولا يُحسب مضافاً
+                var lastInserted: VideoClip? = null
+                var inserted = 0
                 clips.forEach { clip ->
+                    val before = project.clips.size
                     ClipOps.addClip(project, clip, after)
-                    after = clip.id
+                    if (project.clips.size > before) {
+                        inserted++
+                        lastInserted = clip
+                        after = clip.id
+                    }
                 }
-                changedClips(reload = true, resyncPreview = false)
+                val rejected = clips.size - inserted
+                if (inserted > 0) {
+                    changedClips(reload = true, resyncPreview = false)
+                }
                 endEdit()
-                if (wasEmpty) engine.seekTo(0L)
-                select("main", clips.last().id)
+                if (wasEmpty && inserted > 0) engine.seekTo(0L)
+                lastInserted?.let { select("main", it.id) }
                 toast(
-                    if (clips.size == 1) "أُضيف المقطع «${clips.first().name}»"
-                    else "أُضيف ${clips.size} مقاطع"
+                    when {
+                        inserted == 0 ->
+                            "لم يُضف شيء — بلغت حد المقاطع " +
+                                "(${StudioProject.MAX_CLIPS})"
+                        rejected > 0 ->
+                            "أُضيف $inserted مقطع ورُفض $rejected " +
+                                "لبلوغ حد المقاطع " +
+                                "(${StudioProject.MAX_CLIPS})"
+                        inserted == 1 ->
+                            "أُضيف المقطع «${clips.first().name}»"
+                        else -> "أُضيف $inserted مقاطع"
+                    }
                 )
+                if (nonDurable > 0 && inserted > 0) {
+                    toast(
+                        "تنبيه: $nonDurable ملفات بمنح مؤقت — " +
+                            "قد لا تُفتح المسودة كاملة لاحقاً"
+                    )
+                }
             }
         }
     }
@@ -3592,6 +3725,9 @@ class StudioActivity :
 
     private fun saveDraftNow() {
         if (!::project.isInitialized) return
+        // الحالية قيد الحذف: كتم حفظ دورة الحياة عنها حتى
+        // يُركَّب البديل (CodeRabbit ج2)
+        if (project.id == deletedProjectId) return
         // مشروع فارغ جديد لا يُحفظ، لكن حذف آخر مقطع من مسودة
         // محفوظة يجب أن يُحفظ وإلا بُعث المقطع عند إعادة الفتح
         if (project.clips.isEmpty() && project.audioClips.isEmpty() &&
@@ -4696,6 +4832,21 @@ class StudioActivity :
                 pendingReRecordId = null
                 val targetProject = project
                 closePanel()
+                registerRecording(
+                    file, durationMs, atMs, replaceId, targetProject
+                )
+            }
+
+            /**
+             * تسجيل المكتبة قد يفشل (CodeRabbit ج2): الملف
+             * المؤقت يبقى محفوظاً ولا يُحذف إلا بعد نجاح
+             * التسجيل، والفشل يعرض إعادة محاولة بدل رمي
+             * أخذة لا تُستعاد.
+             */
+            private fun registerRecording(
+                file: File, durationMs: Long, atMs: Long,
+                replaceId: String?, targetProject: StudioProject
+            ) {
                 lifecycleScope.launch(Dispatchers.IO) {
                     val pick = MusicLibraryStore.addFile(
                         this@StudioActivity, file,
@@ -4703,10 +4854,30 @@ class StudioActivity :
                             AudioMath.formatTime(atMs),
                         "record"
                     )
-                    file.delete()
+                    if (pick != null) file.delete()
                     withContext(Dispatchers.Main) {
                         if (pick == null) {
-                            toast("تعذّر حفظ التسجيل")
+                            if (!isFinishing && !isDestroyed) {
+                                AlertDialog.Builder(this@StudioActivity)
+                                    .setTitle("تعذّر حفظ التسجيل")
+                                    .setMessage(
+                                        "التسجيل محفوظ مؤقتاً ولم " +
+                                            "يُحذف — أعد المحاولة " +
+                                            "لإدخاله في «خاصتك»"
+                                    )
+                                    .setCancelable(false)
+                                    .setPositiveButton("إعادة المحاولة") { _, _ ->
+                                        registerRecording(
+                                            file, durationMs, atMs,
+                                            replaceId, targetProject
+                                        )
+                                    }
+                                    .setNegativeButton("حذف التسجيل") { _, _ ->
+                                        file.delete()
+                                        toast("حُذف التسجيل المؤقت")
+                                    }
+                                    .show()
+                            }
                             return@withContext
                         }
                         // فحص مدة فاشل لا يرمي أخذة صالحة: مدة
@@ -4831,23 +5002,44 @@ class StudioActivity :
         val id = p.id
         val revision = DraftStore.claimRevision(id)
         kotlinx.coroutines.CoroutineScope(saveDispatcher).launch {
-            DraftStore.saveJson(this@StudioActivity, id, json, revision)
+            val ok = DraftStore.saveJson(
+                this@StudioActivity, id, json, revision
+            )
+            if (!ok) {
+                withContext(Dispatchers.Main) {
+                    toast(
+                        "تعذّر حفظ المشروع الجديد في المسودات — " +
+                            "سيُعاد الحفظ مع أول تعديل"
+                    )
+                }
+            }
         }
     }
 
-    private fun switchToProject(p: StudioProject, forceSave: Boolean) {
-        saveDraftNow()
-        project = p
-        undoStack.clear(); redoStack.clear()
-        selectedKind = "none"; selectedId = null
-        closePanel()
-        loadProjectIntoUi(0L)
-        if (forceSave) forceSaveProject(p) else saveDraftNow()
+    private fun switchToProject(
+        p: StudioProject, forceSave: Boolean,
+        onSwitched: (() -> Unit)? = null
+    ) {
+        // التبديل بعد نجاح حفظ الحالي فقط (CodeRabbit ج2):
+        // تحذير مع فتح القائمة لم يكن إقرار حفظ
+        saveCurrentThen {
+            project = p
+            if (deletedProjectId != p.id) deletedProjectId = null
+            undoStack.clear(); redoStack.clear()
+            selectedKind = "none"; selectedId = null
+            closePanel()
+            loadProjectIntoUi(0L)
+            if (forceSave) forceSaveProject(p) else saveDraftNow()
+            onSwitched?.invoke()
+        }
     }
 
     private fun newEmptyProject() {
-        switchToProject(StudioProject(name = "مشروع جديد"), forceSave = true)
-        toast("مشروع جديد فارغ — أضف فيديو أو صورة من زر +")
+        switchToProject(
+            StudioProject(name = "مشروع جديد"), forceSave = true
+        ) {
+            toast("مشروع جديد فارغ — أضف فيديو أو صورة من زر +")
+        }
     }
 
     private fun showDraftsDialog() {
@@ -4879,13 +5071,14 @@ class StudioActivity :
             val drafts = DraftStore.list(this@StudioActivity)
             withContext(Dispatchers.Main) {
                 dialogOpen = false
-                // فشل الحفظ لا يُخفى: القائمة قد لا تحمل أحدث
-                // تعديل، والتبديل منها قد يفقده — حذّر قبل العرض
+                // فشل الحفظ لا يُخفى: القائمة قد تعرض نسخة
+                // أقدم، لكن التبديل نفسه محظور حتى ينجح حفظ
+                // الحالي (saveCurrentThen) فلا فقد تعديلات
                 if (!saved) {
                     toast(
-                        "تعذّر حفظ أحدث تعديل قبل فتح المسودات — " +
-                            "القائمة قد تعرض نسخة أقدم، فلا تبدّل " +
-                            "المسودة قبل إعادة المحاولة"
+                        "تعذّر حفظ أحدث تعديل — القائمة قد تعرض " +
+                            "نسخة أقدم، ولن يُبدَّل المشروع حتى " +
+                            "ينجح الحفظ"
                     )
                 }
                 showDraftsList(drafts)
@@ -5027,8 +5220,9 @@ class StudioActivity :
             toast("هذه مسودتك الحالية")
             return
         }
-        switchToProject(draft, forceSave = false)
-        toast("فُتحت مسودة «${draft.name}»")
+        switchToProject(draft, forceSave = false) {
+            toast("فُتحت مسودة «${draft.name}»")
+        }
     }
 
     private fun showDraftOptions(draft: StudioProject) {
@@ -5105,11 +5299,18 @@ class StudioActivity :
         }
         val currentRevision = DraftStore.claimRevision(draft.id)
         lifecycleScope.launch(Dispatchers.IO) {
-            if (currentJson != null) {
-                DraftStore.saveJson(
+            if (currentJson != null &&
+                !DraftStore.saveJson(
                     this@StudioActivity, draft.id, currentJson,
                     currentRevision
                 )
+            ) {
+                // نسخ نسخة أقدم بصمت يضلّل: أوقف وبلّغ
+                withContext(Dispatchers.Main) {
+                    toast("تعذّر حفظ أحدث تعديل — لم تُنسخ المسودة")
+                    showDraftsDialog()
+                }
+                return@launch
             }
             val copy = DraftStore.duplicate(this@StudioActivity, draft.id)
             withContext(Dispatchers.Main) {
@@ -5133,6 +5334,15 @@ class StudioActivity :
                     "ملفات الفيديو والصور الأصلية لا تُمس."
             )
             .setPositiveButton("حذف") { _, _ ->
+                // تعليم الحالية محذوفة على الرئيسي قبل بدء
+                // الحذف (CodeRabbit ج2): onPause أثناءه كان
+                // يحفظها من جديد فيُحييها رغم الشاهد إن وصل
+                // حفظه بعد اكتمال الحذف بمراجعة أحدث
+                val deletingCurrent = draft.id == project.id
+                if (deletingCurrent) {
+                    deletedProjectId = draft.id
+                    saveRunnable?.let { handler.removeCallbacks(it) }
+                }
                 lifecycleScope.launch(Dispatchers.IO) {
                     val ok = DraftStore.delete(
                         this@StudioActivity, draft.id
@@ -5140,6 +5350,14 @@ class StudioActivity :
                     val remaining = DraftStore.list(this@StudioActivity)
                     withContext(Dispatchers.Main) {
                         if (!ok) {
+                            // فشل الحذف: المشروع حي، ارفع الكتم
+                            // واحفظ ما تراكم أثناء المحاولة
+                            if (deletingCurrent &&
+                                deletedProjectId == draft.id
+                            ) {
+                                deletedProjectId = null
+                                saveDraftNow()
+                            }
                             toast("تعذّر الحذف")
                         } else {
                             toast("حُذفت مسودة «${draft.name}»")
@@ -5150,6 +5368,7 @@ class StudioActivity :
                                 val next = remaining.firstOrNull()
                                 if (next != null) {
                                     project = next
+                                    deletedProjectId = null
                                     undoStack.clear(); redoStack.clear()
                                     selectedKind = "none"
                                     selectedId = null
@@ -5159,6 +5378,7 @@ class StudioActivity :
                                     project = StudioProject(
                                         name = "مشروع جديد"
                                     )
+                                    deletedProjectId = null
                                     undoStack.clear(); redoStack.clear()
                                     selectedKind = "none"
                                     selectedId = null
@@ -5310,11 +5530,12 @@ class StudioActivity :
             .setPositiveButton("مشروع جديد بهذا القالب") { _, _ ->
                 val p = StudioProject(name = template.name)
                 TemplateMath.applyTo(template, p)
-                switchToProject(p, forceSave = true)
-                toast(
-                    "مشروع «${template.name}» جاهز — أضف وسائطك " +
-                        "وعدّل النصوص النائبة"
-                )
+                switchToProject(p, forceSave = true) {
+                    toast(
+                        "مشروع «${template.name}» جاهز — أضف وسائطك " +
+                            "وعدّل النصوص النائبة"
+                    )
+                }
             }
             .setNeutralButton("تطبيق على المشروع الحالي") { _, _ ->
                 confirmApplyTemplateToCurrent(template)
@@ -5532,9 +5753,8 @@ class StudioActivity :
             addView(
                 StudioUi.tv(
                     this@StudioActivity,
-                    "ابقَ في الاستديو حتى ينتهي: إغلاقه يلغي " +
-                        "التصدير، والتدوير يكمله ويحفظه في المعرض " +
-                        "دون حوار نتيجة. " +
+                    "ابقَ في الاستديو حتى ينتهي: إغلاقه أو " +
+                        "تدوير الشاشة يلغي التصدير. " +
                         "الحجم التقديري نحو ${ExportMath.formatBytes(estimate)}. " +
                         "كل أدوات الاستديو تخرج كما في المعاينة: مقاطع " +
                         "بقصها وسرعتها وفلاترها وانتقالاتها، تراكب ونص " +
@@ -5555,7 +5775,10 @@ class StudioActivity :
         dialog.show()
         val snapshot = DraftStore.fromJson(DraftStore.toJson(project))
             ?: project
-        lifecycleScope.launch(Dispatchers.IO) {
+        // ATOMIC (CodeRabbit ج2): إلغاء دورة الحياة قبل بدء
+        // الجسم كان يمنع finally من تصفير exportRunning فيعلق
+        // حارس التصدير للأبد؛ الآن الجسم يبدأ حتماً وينظّف
+        lifecycleScope.launch(Dispatchers.IO, CoroutineStart.ATOMIC) {
             try {
                 val result = try {
                     exporter.export(snapshot, settings) { pct, eta ->
@@ -5871,11 +6094,11 @@ class StudioActivity :
         if (::voiceRecordPanel.isInitialized) {
             voiceRecordPanel.releaseSilently()
         }
-        // تصدير جارٍ: التدمير المؤقت (تدوير/تغيير إعدادات) لا
-        // يلغيه — يعمل لنهايته ويُحفظ في المعرض، لكن بلا إعادة
-        // ربط للواجهة الجديدة فلا حوار نتيجة بعد التدوير.
-        // الإغلاق الحقيقي يلغيه بدل تركه يعمل على نشاط ميت
-        if (!isChangingConfigurations) activeExporter?.cancel()
+        // تصدير جارٍ يُلغى عند أي تدمير بما فيه إعادة
+        // الإنشاء (CodeRabbit ج2): تركه يعمل بعد التدوير كان
+        // يتركه بلا مالك — لا واجهة تلغيه ولا نتيجة تُعرض،
+        // وحارس exportRunning وحده لا يكفي مالكاً
+        activeExporter?.cancel()
         activeExporter = null
         // حفظ مؤجل/حلقة إطارات بعد الإغلاق: الأول كان يطلق
         // على موزّع مغلق، والثانية تدور على نشاط ميت

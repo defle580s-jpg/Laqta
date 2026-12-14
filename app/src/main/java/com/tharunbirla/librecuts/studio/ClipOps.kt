@@ -4,6 +4,29 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
+ * نتيجة عملية تُدخل مقاطع جديدة (تقسيم/تكرار/تجميد) بإشارة رفض
+ * مميزة: [CapacityFull] وحدها تعني أن سقف المقاطع منع العملية
+ * (فيعرض المستدعي رسالة سعة)، و[Rejected] أي سبب آخر (قفل/موضع
+ * غير صالح/داخل انتقال) فيعرض رسالته الخاصة بذلك السبب. الدوال
+ * القديمة المعيدة VideoClip? تبقى وتشتق منها (null عند أي رفض).
+ */
+sealed interface ClipOpResult {
+    /** نجحت العملية؛ [clip] المقطع المُدخل (نصف/نسخة/تجميد). */
+    data class Success(val clip: VideoClip) : ClipOpResult
+
+    /**
+     * السعة منعت العملية قبل أي تعديل: تحتاج [neededSlots] خانة
+     * (تجميد وسطي خانتين، غيره خانة) والمتاح [availableSlots] فقط.
+     */
+    data class CapacityFull(
+        val neededSlots: Int, val availableSlots: Int
+    ) : ClipOpResult
+
+    /** رفض لسبب غير السعة (غير موجود/مقفل/موضع/انتقال/نوع). */
+    data object Rejected : ClipOpResult
+}
+
+/**
  * عمليات المقاطع الرئيسية النقية (1.6): إضافة/تقسيم/تكرار/حذف/ترتيب/
  * قص حواف/تجميد/استبدال/سرعة ومنحنى. كلها تحترم القفل، والتراجع
  * مسؤولية الواجهة (لقطات JSON تشمل المقاطع كما هي).
@@ -47,6 +70,14 @@ object ClipOps {
     private fun hasClipSlots(project: StudioProject, needed: Int = 1): Boolean =
         project.clips.size + needed <= StudioProject.MAX_CLIPS
 
+    /** إشارة رفض السعة بعدد الخانات المطلوبة والمتاحة فعلاً. */
+    private fun capacityFull(
+        project: StudioProject, needed: Int
+    ): ClipOpResult.CapacityFull = ClipOpResult.CapacityFull(
+        neededSlots = needed,
+        availableSlots = max(0, StudioProject.MAX_CLIPS - project.clips.size)
+    )
+
     /**
      * إضافة مقطع بعد [afterId] إن وُجد وإلا في النهاية. يعيد موضعه،
      * أو -1 عند امتلاء السعة (قبل نقل أي انتقال أو إدخال) حتى لا
@@ -80,14 +111,22 @@ object ClipOps {
      * زرع سرعة القطع في الطرفين حتى لا تقفز السرعة، والعكس يبدّل جهتي
      * المصدر، والتجميد/الصورة يقسّمان المدة.
      */
-    fun splitClip(project: StudioProject, clipId: String, atMs: Long): VideoClip? {
+    fun splitClip(project: StudioProject, clipId: String, atMs: Long): VideoClip? =
+        (splitClipResult(project, clipId, atMs) as? ClipOpResult.Success)?.clip
+
+    /**
+     * كـ[splitClip] لكن الرفض مميز: موضع/انتقال/قفل = [ClipOpResult.Rejected]
+     * وسعة ممتلئة وحدها = [ClipOpResult.CapacityFull]، حتى لا يعرض
+     * المستدعي رسالة موضع رأس التشغيل حين المنع من السقف. تُفحص
+     * صلاحية الموضع قبل السعة فلا تُنسب للسعة عملية مستحيلة أصلاً.
+     */
+    fun splitClipResult(
+        project: StudioProject, clipId: String, atMs: Long
+    ): ClipOpResult {
         val index = project.clips.indexOfFirst { it.id == clipId }
-        if (index < 0) return null
+        if (index < 0) return ClipOpResult.Rejected
         val clip = project.clips[index]
-        if (clip.locked) return null
-        // سعة ممتلئة: التقسيم كان يقصّر الأصل ثم يُسقط التطبيع
-        // النصف الأيمن الجديد ويُبلَّغ عن نجاح. ارفض قبل أي تعديل
-        if (!hasClipSlots(project)) return null
+        if (clip.locked) return ClipOpResult.Rejected
         // تقسيم داخل نافذة انتقال يمسّ هذا المقطع (صادراً أو
         // وارداً) كان يزيح بداية التالي ويطيل المشروع بمقدار
         // ما تبقّى من النافذة لأن النصفين لا انتقال بينهما
@@ -96,11 +135,14 @@ object ClipOps {
         val window = TransitionMath.windowAt(project, atMs)
         if (window != null && atMs > window.startMs &&
             (index == window.index || index == window.index + 1)
-        ) return null
+        ) return ClipOpResult.Rejected
         val offset = atMs - project.clipStartMs(index)
         if (offset < ClipMath.MIN_CLIP_MS ||
             offset > clip.durationMs - ClipMath.MIN_CLIP_MS
-        ) return null
+        ) return ClipOpResult.Rejected
+        // سعة ممتلئة: التقسيم كان يقصّر الأصل ثم يُسقط التطبيع
+        // النصف الأيمن الجديد ويُبلَّغ عن نجاح. ارفض قبل أي تعديل
+        if (!hasClipSlots(project)) return capacityFull(project, 1)
 
         val right = copyOf(clip)
         right.locked = false
@@ -116,7 +158,7 @@ object ClipOps {
             }
             else -> {
                 val len = ClipMath.sourceLenMs(clip)
-                if (len < 2L) return null
+                if (len < 2L) return ClipOpResult.Rejected
                 // حد المصدر 1ms لا MIN_CLIP_MS: مقطع قصير بطيء (150ms عند
                 // ×0.1 = 1.5ث على الخط) كان coerceIn(100, 50) ينهار،
                 // وقص عند ×0.1 كان يُزاح لمسافة 100ms مصدر بدل موضع رأس
@@ -148,7 +190,7 @@ object ClipOps {
         clip.transitionAfter = null
         project.clips.add(index + 1, right)
         project.normalize()
-        return right
+        return ClipOpResult.Success(right)
     }
 
     /** تقسيم منحنى عند كسر u إلى منحنيي النصفين (فارغ إن لا منحنى). */
@@ -174,20 +216,30 @@ object ClipOps {
     }
 
     /** تكرار مقطع مباشرة بعده (النسخة غير مقفلة). */
-    fun duplicateClip(project: StudioProject, clipId: String): VideoClip? {
+    fun duplicateClip(project: StudioProject, clipId: String): VideoClip? =
+        (duplicateClipResult(project, clipId) as? ClipOpResult.Success)?.clip
+
+    /**
+     * كـ[duplicateClip] لكن رفض السعة مميز [ClipOpResult.CapacityFull]
+     * عن القفل/الغياب [ClipOpResult.Rejected]، والأصل وانتقاله لا
+     * يُمسّان عند أي رفض.
+     */
+    fun duplicateClipResult(
+        project: StudioProject, clipId: String
+    ): ClipOpResult {
         val index = project.clips.indexOfFirst { it.id == clipId }
-        if (index < 0) return null
-        if (project.clips[index].locked) return null
+        if (index < 0) return ClipOpResult.Rejected
+        if (project.clips[index].locked) return ClipOpResult.Rejected
         // سعة ممتلئة: النسخة كانت تبقى ويُسقط التطبيع آخر مقطع
         // موجود. ارفض قبل مسح/نقل انتقال الأصل
-        if (!hasClipSlots(project)) return null
+        if (!hasClipSlots(project)) return capacityFull(project, 1)
         val copy = copyOf(project.clips[index])
         copy.locked = false
         // النسخة ترث انتقال الحدّ التالي، وبين الأصل ونسخته لا انتقال
         project.clips[index].transitionAfter = null
         project.clips.add(index + 1, copy)
         project.normalize()
-        return copy
+        return ClipOpResult.Success(copy)
     }
 
     fun deleteClip(project: StudioProject, clipId: String): Boolean {
@@ -438,10 +490,16 @@ object ClipOps {
                 }
                 // توسيع النافذة القصيرة زمنياً: الطرف الذي لم يتحرك
                 // يثبت ويتراجع المتحرك، وإن تحركا معاً تُوسَّع النهاية
-                // ثم البداية. إن كان المصدر كله دون الحد الزمني أصلاً
-                // (قصير سريع) لا توسيع ممكن فيبقى المرشح كما هو
+                // ثم البداية. وإن بلغ الطرف المفضّل حدّ المصدر وبقي
+                // مصدر في الطرف الآخر يُوسَّع الآخر بدل الدوران على
+                // حدّ لا يتحرك ثم اعتماد نافذة دون الحد. كل دورة
+                // توسّع الامتداد فعلاً ما دام مصدر باقياً، والتقدير
+                // بالتناسب قد يقلّ عند التمدد لمنطقة أسرع فيُعاد
+                // القياس على المرشح نفسه قبل أي اعتماد
+                val oldStart = clip.trimStartMs
+                val oldEnd = oldStart + ClipMath.sourceLenMs(clip)
                 var guard = 0
-                while (guard++ < 4) {
+                while (guard++ < 64) {
                     val dur = candidateDurationMs(start, end)
                     if (dur >= ClipMath.MIN_CLIP_MS.toDouble() ||
                         (start <= 0L && end >= clip.sourceDurationMs)
@@ -453,18 +511,35 @@ object ClipOps {
                         ).toLong()
                     } else ClipMath.MIN_CLIP_MS
                     val deficit = max(1L, neededSpan - (end - start))
-                    val oldStart = clip.trimStartMs
-                    val oldEnd = oldStart + ClipMath.sourceLenMs(clip)
-                    when {
-                        start != oldStart && end == oldEnd ->
-                            start = max(0L, start - deficit)
-                        end != oldEnd && start == oldStart ->
-                            end = min(clip.sourceDurationMs, end + deficit)
-                        end < clip.sourceDurationMs ->
-                            end = min(clip.sourceDurationMs, end + deficit)
-                        else -> start = max(0L, start - deficit)
+                    val preferStart = when {
+                        start != oldStart && end == oldEnd -> true
+                        end != oldEnd && start == oldStart -> false
+                        end < clip.sourceDurationMs -> false
+                        else -> true
                     }
+                    val beforeStart = start
+                    val beforeEnd = end
+                    if (preferStart) {
+                        start = max(0L, start - deficit)
+                        // البداية عند حدّ المصدر: الباقي من النهاية
+                        if (start == beforeStart) {
+                            end = min(clip.sourceDurationMs, end + deficit)
+                        }
+                    } else {
+                        end = min(clip.sourceDurationMs, end + deficit)
+                        // النهاية عند حدّ المصدر: الباقي من البداية
+                        if (end == beforeEnd) {
+                            start = max(0L, start - deficit)
+                        }
+                    }
+                    if (start == beforeStart && end == beforeEnd) break
                 }
+                // لا نجاح كاذب: مرشح ما زال دون الحد الزمني (المصدر
+                // كله قصير سريع أصلاً) يُرفض والمقطع كما هو، بدل
+                // اعتماد نافذة مدتها على الخط دون الحد الأدنى
+                if (candidateDurationMs(start, end) <
+                    ClipMath.MIN_CLIP_MS.toDouble()
+                ) return false
                 // إزاحة بداية التشغيل على الخط تُقاس بخريطة سرعة ما
                 // قبل القصّ حتماً: قياسها بالمنحنى المعاد تطبيعه على
                 // النافذة الجديدة مع حدود قديمة كان يزيح الكي فريم
@@ -557,18 +632,33 @@ object ClipOps {
      */
     fun freezeAt(
         project: StudioProject, clipId: String, atMs: Long, freezeMs: Long = 2000L
-    ): VideoClip? {
+    ): VideoClip? =
+        (freezeAtResult(project, clipId, atMs, freezeMs)
+            as? ClipOpResult.Success)?.clip
+
+    /**
+     * كـ[freezeAt] لكن الرفض مميز: تجميد وسطي يحتاج خانتين فرفضه
+     * [ClipOpResult.CapacityFull] بـneededSlots=2 (لا رسالة انتقال)،
+     * وتجميد حافة يحتاج خانة فينجح إن بقيت واحدة، وداخل انتقال أو
+     * مقفل/صورة/تجميد [ClipOpResult.Rejected].
+     */
+    fun freezeAtResult(
+        project: StudioProject, clipId: String, atMs: Long,
+        freezeMs: Long = 2000L
+    ): ClipOpResult {
         val index = project.clips.indexOfFirst { it.id == clipId }
-        if (index < 0) return null
+        if (index < 0) return ClipOpResult.Rejected
         val clip = project.clips[index]
-        if (clip.locked || clip.isImage || ClipMath.isFreeze(clip)) return null
+        if (clip.locked || clip.isImage || ClipMath.isFreeze(clip)) {
+            return ClipOpResult.Rejected
+        }
         // تجميد داخل نافذة انتقال: التقسيم الداخلي مرفوض أصلاً،
         // وبلا هذا الحارس كان يسقط لفرع الحافة فيُدخل التجميد
         // قبل المقطع كله أو بعده بصمت في موضع غير المطلوب
         val window = TransitionMath.windowAt(project, atMs)
         if (window != null && atMs > window.startMs &&
             (index == window.index || index == window.index + 1)
-        ) return null
+        ) return ClipOpResult.Rejected
         val offset = (atMs - project.clipStartMs(index))
             .coerceIn(0L, clip.durationMs)
         val canSplit = offset >= ClipMath.MIN_CLIP_MS &&
@@ -578,7 +668,10 @@ object ClipOps {
         // للنصف الأيمن وأخرى للتجميد، وبـ511 مقطعاً كان التقسيم
         // يأخذ الأخيرة ثم يُسقط التطبيع النصف الأيمن عند إدخال
         // التجميد مع تأكيد نجاح. تجميد الحافة يحتاج خانة واحدة
-        if (!hasClipSlots(project, if (canSplit) 2 else 1)) return null
+        val neededSlots = if (canSplit) 2 else 1
+        if (!hasClipSlots(project, neededSlots)) {
+            return capacityFull(project, neededSlots)
+        }
         val frameSourceMs = ClipMath.sourceTimeAt(clip, offset)
             .coerceIn(0L, max(0L, clip.sourceDurationMs - 40L))
         val freeze = VideoClip(
@@ -646,7 +739,7 @@ object ClipOps {
             project.clips.add(index + 1, freeze)
         }
         project.normalize()
-        return freeze
+        return ClipOpResult.Success(freeze)
     }
 
     /**

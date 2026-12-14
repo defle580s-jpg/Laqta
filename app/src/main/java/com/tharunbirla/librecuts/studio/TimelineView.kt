@@ -1392,6 +1392,21 @@ class TimelineView @JvmOverloads constructor(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_POINTER_UP) {
+            // إصبع رُفع وبقي آخر (نهاية قرص غالباً): event.x
+            // قد يكون للرافع، والسحب التالي يقرأ إحداثي الباقي
+            // كإصبع أول. أعد تأسيس أصل السحب على الباقي ورأس
+            // التشغيل الحالي وإلا قفز التنقّل بدلتا الإصبعين
+            val lifted = event.actionIndex
+            for (i in 0 until event.pointerCount) {
+                if (i == lifted) continue
+                scrubStartX = event.getX(i)
+                scrubStartMs = playheadMs
+                downX = event.getX(i); downY = event.getY(i)
+                lastX = event.getX(i)
+                break
+            }
+        }
         scaleDetector.onTouchEvent(event)
         if (scaleDetector.isInProgress) {
             // قرص أثناء سحب: إنهاء معاملة التراجع/إعادة التحميل،
@@ -1427,6 +1442,15 @@ class TimelineView @JvmOverloads constructor(
                         if (dragMode in dragModes) {
                             dragTransactionStarted = true
                             listener?.onDragStart()
+                        } else {
+                            // خط أساس التنقّل يُلتقط عند تجاوز
+                            // العتبة لا عند اللمس: التشغيل قد
+                            // يتقدم أثناء تردد الإصبع تحتها،
+                            // وخط اللمس كان يعيد البحث للخلف
+                            // بقدر ما تقدم. الحركة بعدها تراكمية
+                            // من هنا فالسحب البطيء يبلغ المغنطة
+                            scrubStartX = event.x
+                            scrubStartMs = playheadMs
                         }
                     }
                 }

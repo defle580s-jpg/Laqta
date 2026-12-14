@@ -88,10 +88,11 @@ object DraftStore {
     ): Boolean {
         val safeId = safeId(id)
         val tombstone = deletedAtRevision[safeId]
-        if (tombstone != null) {
-            if (revision <= tombstone) return false
-            deletedAtRevision.remove(safeId)
-        }
+        if (tombstone != null && revision <= tombstone) return false
+        // الشاهد يبقى أثناء الكتابة وعند فشلها (CodeRabbit ج2):
+        // إزالته قبل نجاحها كانت تفتح الباب لحفظ أقدم في الطابور
+        // (مراجعته <= الشاهد لكنه يصل بعد فشل الأحدث) فيُحيي
+        // المحذوفة. يُزال فقط بعد نجاح الكتابة أدناه.
         if (revision < (writtenRevision[safeId] ?: 0L)) return true
         val tmp = File(dir(context), "$safeId.${System.nanoTime()}.tmp")
         return try {
@@ -99,12 +100,14 @@ object DraftStore {
             val dest = File(dir(context), "$safeId.json")
             if (tmp.renameTo(dest)) {
                 writtenRevision[safeId] = revision
+                deletedAtRevision.remove(safeId)
                 true
             } else {
                 // بعض أنظمة الملفات لا تستبدل بالrename: انسخ ثم احذف المؤقت
                 tmp.copyTo(dest, overwrite = true)
                 tmp.delete()
                 writtenRevision[safeId] = revision
+                deletedAtRevision.remove(safeId)
                 true
             }
         } catch (e: Exception) {

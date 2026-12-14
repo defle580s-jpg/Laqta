@@ -815,13 +815,39 @@ class MainActivity : AppCompatActivity() {
     private fun navigateToEditingScreen(uris: List<Uri>) = launchOnce {
         if (uris.isEmpty()) { navigating = false; return@launchOnce }
         // إذن دائم إن أتاحه المزوّد (مستندات) فتبقى المسودة
-        // قابلة للفتح لاحقاً؛ منح المشاركة المؤقتة ترفض بصمت
+        // قابلة للفتح لاحقاً. منح المشاركة المؤقتة ترفض التثبيت:
+        // لا صمت بعد اليوم (CodeRabbit ج2) — نتحقق من المنح
+        // الدائمة الفعلية ونبلّغ إن بقي عنصر بمنح مؤقت فقط،
+        // لأن مسودته قد لا تُفتح بعد انتهاء المنح ولا إعادة
+        // الحفظ تستعيد الوصول.
+        var nonDurable = 0
         uris.forEach { uri ->
             try {
                 contentResolver.takePersistableUriPermission(
                     uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
             } catch (e: Exception) { }
+            // وسائط MediaStore تُقرأ بإذن الوسائط لا بمنح دائم،
+            // وملفاتنا بمزوّدنا: لا تحذير كاذب عليهما
+            val durable = uri.authority == "media" ||
+                uri.authority?.startsWith(packageName) == true ||
+                try {
+                    contentResolver.persistedUriPermissions.any {
+                        it.uri == uri && it.isReadPermission
+                    }
+                } catch (e: Exception) { false }
+            if (!durable) nonDurable++
+        }
+        if (nonDurable > 0) {
+            showToast(
+                if (uris.size == 1) {
+                    "تنبيه: منح هذا الملف مؤقت — قد لا تُفتح " +
+                        "المسودة لاحقاً بعد انتهاء المنح"
+                } else {
+                    "تنبيه: $nonDurable من ${uris.size} ملفات " +
+                        "بمنح مؤقت — قد لا تُفتح المسودة كاملة لاحقاً"
+                }
+            )
         }
         val intent = Intent(this, com.tharunbirla.librecuts.studio.StudioActivity::class.java).apply {
             putExtra("VIDEO_URI", uris[0])
@@ -875,7 +901,12 @@ class MainActivity : AppCompatActivity() {
         // مع مشاركة كبيرة كان تربيعياً قبل أي قصّ
         val uriSet = linkedSetOf<Uri>()
         fun add(uri: Uri?) {
-            if (uri != null) uriSet.add(uri)
+            // مشاركة خارجية: content فقط (CodeRabbit ج2).
+            // file:// من مرسل كان يُفحص بمساره المحلي بهوية
+            // لقطة؛ المنح المشروعة تأتي عبر مزوّد محتوى.
+            if (uri != null && uri.scheme == "content") {
+                uriSet.add(uri)
+            }
         }
         @Suppress("DEPRECATION")
         when (action) {
