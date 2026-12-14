@@ -43,7 +43,7 @@
                 android:id="@+id/tvSelectedAlbumName"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="All Videos"
+                android:text="@string/tr_a30d376fc1"
                 android:textColor="@color/colorOnSurface"
                 android:textSize="18sp"
                 android:textStyle="bold" />
@@ -83,7 +83,8 @@
             android:id="@+id/chipGroupFilter"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            app:singleSelection="true">
+            app:singleSelection="true"
+            app:selectionRequired="true">
 
             <com.google.android.material.chip.Chip
                 android:id="@+id/chipVideos"
@@ -91,7 +92,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:checked="true"
-                android:text="Videos"
+                android:text="@string/tr_554cfab393"
                 app:chipIcon="@drawable/ic_play_24" />
 
             <com.google.android.material.chip.Chip
@@ -99,7 +100,7 @@
                 style="@style/Widget.Material3.Chip.Filter"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Photos"
+                android:text="@string/tr_5daaf223b0"
                 app:chipIcon="@drawable/ic_image_24" />
 
             <com.google.android.material.chip.Chip
@@ -107,7 +108,7 @@
                 style="@style/Widget.Material3.Chip.Filter"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Audio"
+                android:text="@string/tr_b22f0418e8"
                 app:chipIcon="@drawable/ic_audio_24" />
 
         </com.google.android.material.chip.ChipGroup>
@@ -146,7 +147,7 @@
                 android:id="@+id/tvEmptyState"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="No videos found on device."
+                android:text="@string/tr_8cf240f3fe"
                 android:textColor="@color/iconSecondary"
                 android:textSize="14sp"
                 android:gravity="center" />
@@ -156,7 +157,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="12dp"
-                android:text="Allow Access to All Videos"
+                android:text="@string/tr_ddb81680f1"
                 android:textColor="#FFFFFF"
                 app:cornerRadius="8dp"
                 android:visibility="gone" />
@@ -167,7 +168,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
-                android:text="Browse System Folders"
+                android:text="@string/tr_60af13c1b3"
                 app:cornerRadius="8dp" />
         </LinearLayout>
     </FrameLayout>
