@@ -1,3 +1,5 @@
+@file:OptIn(androidx.media3.common.util.UnstableApi::class)
+
 package com.tharunbirla.librecuts.studio
 
 import android.content.Context
@@ -37,7 +39,6 @@ import kotlin.math.log10
  * الواردة ظاهرة حتى يجهز الرئيسي فلا وميض. وضع الطبقات البصري
  * تحسبه الواجهة من TransitionMath.poseAt نفسها.
  */
-@OptIn(androidx.media3.common.util.UnstableApi::class)
 class PreviewEngine(
     private val context: Context,
     private val onTick: (positionMs: Long, playing: Boolean) -> Unit,

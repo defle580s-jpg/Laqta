@@ -1,3 +1,5 @@
+@file:OptIn(androidx.media3.common.util.UnstableApi::class)
+
 package com.tharunbirla.librecuts.studio
 
 import android.content.Context
@@ -25,7 +27,6 @@ import kotlin.math.sin
  * ملحوظة إحداثيات: vTexSamplingCoord أصلها أسفل-يسار في GL،
  * فتُقلب v حتى يطابق القناعُ الخطي اتجاهَ التصدير والمعاينة.
  */
-@OptIn(androidx.media3.common.util.UnstableApi::class)
 class OverlayPreviewEffect : GlEffect {
 
     data class Params(

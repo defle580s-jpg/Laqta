@@ -1,3 +1,5 @@
+@file:OptIn(androidx.media3.common.util.UnstableApi::class)
+
 package com.tharunbirla.librecuts.studio
 
 import android.content.Context
@@ -33,7 +35,6 @@ import kotlin.math.max
  * المعاينة كما في التصدير. نصف قطر تمويه الخلفية تقريبي
  * بين المعاينة والتصدير — حدّ مُعلن.
  */
-@OptIn(androidx.media3.common.util.UnstableApi::class)
 class ColorPreviewEffect : GlEffect {
 
     @Volatile
