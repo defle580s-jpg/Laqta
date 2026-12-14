@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">LibreCuts</string>
+    <string name="app_name">لقطة</string>
     <string name="trim">Bijsnijden</string>
     <string name="split">Splitsen</string>
     <string name="export">Exporteren</string>
@@ -17,7 +17,7 @@
     <string name="str_low_quality_fastest">Lage kwaliteit (Snelste)</string>
     <string name="str_smallest_file_size_fastest_exp">Kleinste bestand, snelste export</string>
     <string name="str_export_location">Exportlocatie</string>
-    <string name="str_downloads_librecuts">Downloads/LibreCuts</string>
+    <string name="str_downloads_librecuts">Downloads/Laqta</string>
     <string name="str_preview">VOORBEELD</string>
     <string name="str_0_00_0_00">0:00 / 0:00</string>
     <string name="str_timeline_empty">Tijdlijn leeg</string>
@@ -77,7 +77,7 @@
     <string name="str_settings">Instellingen</string>
     <string name="str_general">Algemeen</string>
     <string name="str_export_folder">Exportmap</string>
-    <string name="str_default_movies_librecuts">Standaard (Movies/LibreCuts)</string>
+    <string name="str_default_movies_librecuts">Standaard (Movies/Laqta)</string>
     <string name="str_check_for_updates">Controleren op updates</string>
     <string name="str_manually_check_for_the_latest">Handmatig op updates controleren</string>
     <string name="str_v1_0_beta4">v1.0-beta5</string>
@@ -138,8 +138,8 @@
     <string name="str_video_export_folder">Video exportmap</string>
     <string name="str_audio_export_folder">Audio exportmap</string>
     <string name="str_snapshot_export_folder">Plaatjes exportmap</string>
-    <string name="str_default_music_librecuts">Standaard (Music/LibreCuts)</string>
-    <string name="str_default_pictures_librecuts">Standaard (Pictures/LibreCuts)</string>
+    <string name="str_default_music_librecuts">Standaard (Music/Laqta)</string>
+    <string name="str_default_pictures_librecuts">Standaard (Pictures/Laqta)</string>
     <string name="str_app_language">App taal</string>
     <string name="str_system_default">Systeemtaal</string>
     <string name="str_opacity">Doorzichtigheid</string>

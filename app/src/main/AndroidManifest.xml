@@ -45,6 +45,7 @@
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="video/*" />
                 <data android:mimeType="image/*" />
@@ -60,31 +61,30 @@
         </activity>
 
         <activity
-            android:name=".VideoEditingActivity"
-            android:exported="true"
+            android:name=".studio.StudioActivity"
+            android:exported="false"
             android:theme="@style/Editor"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize"
             android:windowSoftInputMode="adjustResize" />
 
         <activity
-            android:name=".ProjectImportActivity"
+            android:name=".PhotoEditorActivity"
             android:exported="false"
-            android:theme="@style/AppTheme" />
+            android:theme="@style/Editor"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".CollageActivity"
+            android:exported="false"
+            android:theme="@style/Editor"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize" />
 
         <activity
             android:name=".ErrorDisplayActivity"
             android:exported="false"
             android:theme="@style/Editor" />
 
-        <service
-            android:name=".services.ExportService"
-            android:foregroundServiceType="dataSync"
-            android:exported="false" />
-            
-        <service
-            android:name=".services.ProxyGenerationService"
-            android:foregroundServiceType="dataSync"
-            android:exported="false" />
     </application>
 
 </manifest>

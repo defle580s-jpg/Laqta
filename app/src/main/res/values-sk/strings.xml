@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="str_loop">Slučka</string>
-    <string name="app_name">LibreCuts</string>
+    <string name="app_name">لقطة</string>
     <string name="trim">Strih</string>
     <string name="split">Rozdeliť</string>
     <string name="export">Exportovať</string>
@@ -18,7 +18,7 @@
     <string name="str_low_quality_fastest">Nízka kvalita (najrýchlejšie)</string>
     <string name="str_smallest_file_size_fastest_exp">Najmenšia veľkosť súboru, najrýchlejší export</string>
     <string name="str_export_location">Miesto exportu</string>
-    <string name="str_downloads_librecuts">Downloads/LibreCuts</string>
+    <string name="str_downloads_librecuts">Downloads/Laqta</string>
     <string name="str_preview">NÁHĽAD</string>
     <string name="str_0_00_0_00">0:00 / 0:00</string>
     <string name="str_timeline_empty">Časová os je prázdna</string>
@@ -54,7 +54,7 @@
     <string name="str_settings">Nastavenia</string>
     <string name="str_general">Všeobecné</string>
     <string name="str_export_folder">Priečinok na export</string>
-    <string name="str_default_movies_librecuts">Predvolené (Movies/LibreCuts)</string>
+    <string name="str_default_movies_librecuts">Predvolené (Movies/Laqta)</string>
     <string name="str_check_for_updates">Skontrolovať dostupnosť aktualizácií</string>
     <string name="str_manually_check_for_the_latest">Manuálne skontrolovať, či je k dispozícii najnovšia verzia</string>
     <string name="str_v1_0_beta4">v1.0-beta5</string>
@@ -109,8 +109,8 @@
     <string name="toast_failed_to_save_video_to_galler">Nepodarilo sa uložiť video do galérie</string>
     <string name="toast_export_cancelled">Export bol zrušený</string>
     <string name="str_snapshot_export_folder">Priečinok na export snímok</string>
-    <string name="str_default_music_librecuts">Predvolené (Music/LibreCuts)</string>
-    <string name="str_default_pictures_librecuts">Predvolené (Pictures/LibreCuts)</string>
+    <string name="str_default_music_librecuts">Predvolené (Music/Laqta)</string>
+    <string name="str_default_pictures_librecuts">Predvolené (Pictures/Laqta)</string>
     <string name="str_app_language">Jazyk aplikácie</string>
     <string name="str_system_default">Predvolené nastavenie systému</string>
     <string name="str_opacity">Priehľadnosť</string>

@@ -4,7 +4,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.widget.ImageButton
@@ -32,7 +31,7 @@ class ErrorDisplayActivity : AppCompatActivity() {
 
         val fullDiagnosticLog = """
             ==================================================
-                        LIBRECUTS CRASH REPORT               
+                        LAQTA CRASH REPORT               
             ==================================================
             App Version : $appVersion
             Device      : ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, API ${Build.VERSION.SDK_INT})
@@ -51,11 +50,11 @@ class ErrorDisplayActivity : AppCompatActivity() {
         """.trimIndent()
 
         // Bind Views
-        findViewById<TextView>(R.id.tvErrorCode).text = "Error Code: $errorCode"
+        findViewById<TextView>(R.id.tvErrorCode).text = "رمز الخطأ: $errorCode"
         findViewById<TextView>(R.id.tvErrorDescription).text = errorDesc
-        findViewById<TextView>(R.id.tvAppVersion).text = "App Version: $appVersion"
-        findViewById<TextView>(R.id.tvDeviceModel).text = "Device: ${Build.MANUFACTURER} ${Build.MODEL}"
-        findViewById<TextView>(R.id.tvAndroidVersion).text = "Android Version: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
+        findViewById<TextView>(R.id.tvAppVersion).text = "إصدار التطبيق: $appVersion"
+        findViewById<TextView>(R.id.tvDeviceModel).text = "الجهاز: ${Build.MANUFACTURER} ${Build.MODEL}"
+        findViewById<TextView>(R.id.tvAndroidVersion).text = "إصدار أندرويد: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
         findViewById<TextView>(R.id.tvErrorLog).text = errorLog
 
         findViewById<ImageButton>(R.id.btnBack).setOnClickListener {
@@ -74,30 +73,6 @@ class ErrorDisplayActivity : AppCompatActivity() {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             clipboard.setPrimaryClip(ClipData.newPlainText("Crash Log", fullDiagnosticLog))
             Toast.makeText(this, R.string.toast_log_copied_to_clipboard, Toast.LENGTH_SHORT).show()
-        }
-
-        findViewById<MaterialButton>(R.id.btnReportGithub).setOnClickListener {
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("Crash Log", fullDiagnosticLog))
-
-            val issueTitle = Uri.encode("[Bug Report] $errorCode: Application Issue")
-            val logSnippet = if (fullDiagnosticLog.length <= 3500) fullDiagnosticLog else fullDiagnosticLog.take(3500) + "\n... (Full log copied to clipboard)"
-            val issueBody = Uri.encode(
-                "## Application Crash Report ($errorCode)\n\n" +
-                "### Description\n" +
-                "$errorDesc\n\n" +
-                "### Technical Diagnostic Log\n```\n" +
-                logSnippet +
-                "\n```\n\n" +
-                "*Note: The complete error log has been copied to your clipboard.*"
-            )
-            val url = "https://github.com/tharunbirla/librecuts/issues/new?title=$issueTitle&body=$issueBody"
-            try {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                Toast.makeText(this, "Full crash log copied to clipboard!", Toast.LENGTH_LONG).show()
-            } catch (e: Exception) {
-                Toast.makeText(this, "Could not open browser. Log copied to clipboard.", Toast.LENGTH_LONG).show()
-            }
         }
 
         findViewById<MaterialButton>(R.id.btnRestartApp).setOnClickListener {

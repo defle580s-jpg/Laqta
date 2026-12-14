@@ -1,0 +1,173 @@
+package com.tharunbirla.librecuts.studio
+
+import android.content.Context
+import com.google.gson.Gson
+import com.google.gson.GsonBuilder
+import java.io.File
+
+/** حفظ/فتح مسودات الاستديو JSON داخل filesDir/studio_drafts. */
+object DraftStore {
+    private val gson: Gson = GsonBuilder().create()
+
+    private fun dir(context: Context): File =
+        File(context.filesDir, "studio_drafts").apply { if (!exists()) mkdirs() }
+
+    fun toJson(project: StudioProject): String = gson.toJson(project)
+
+    fun fromJson(json: String): StudioProject? = try {
+        gson.fromJson(json, StudioProject::class.java)?.apply {
+            // Gson قد يترك قوائم null من مسودات قديمة/ناقصة
+            if (clips == null) clips = mutableListOf()
+            if (audioClips == null) audioClips = mutableListOf()
+            if (textItems == null) textItems = mutableListOf()
+            if (overlayItems == null) overlayItems = mutableListOf()
+            // عناصر null داخل القوائم وقوائم كي فريم null يعالجها normalize
+            // (التكرار هنا قبلها كان ينهار على عنصر null فيُسقط المسودة كلها)
+            normalize()
+        }
+    } catch (e: Exception) {
+        null
+    }
+
+    fun save(context: Context, project: StudioProject): Boolean {
+        project.updatedAt = System.currentTimeMillis()
+        return saveJson(context, project.id, toJson(project))
+    }
+
+    /**
+     * كتابة JSON جاهز (لقطة من الخيط الرئيسي) بأمان من خيط خلفي.
+     * ملف مؤقت فريد لكل كتابة + rename ذري بلا حذف مسبق: حفظان متزامنان
+     * (مؤجل + onPause) كانا يتشاركان نفس tmp ويحذفان الوجهة قبل rename
+     * فيضيع أو يتلف أحدث حفظ. synchronized يرتب الكتابات داخل العملية.
+     */
+    fun exists(context: Context, id: String): Boolean =
+        File(dir(context), "${safeId(id)}.json").isFile
+
+    private fun safeId(id: String): String =
+        id.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+            .ifEmpty { newId() }
+
+    @Synchronized
+    fun saveJson(context: Context, id: String, json: String): Boolean {
+        val safeId = safeId(id)
+        val tmp = File(dir(context), "$safeId.${System.nanoTime()}.tmp")
+        return try {
+            tmp.writeText(json)
+            val dest = File(dir(context), "$safeId.json")
+            if (tmp.renameTo(dest)) {
+                true
+            } else {
+                // بعض أنظمة الملفات لا تستبدل بالrename: انسخ ثم احذف المؤقت
+                tmp.copyTo(dest, overwrite = true)
+                tmp.delete()
+                true
+            }
+        } catch (e: Exception) {
+            tmp.delete()
+            false
+        }
+    }
+
+    fun load(context: Context, id: String): StudioProject? {
+        val f = File(dir(context), "${safeId(id)}.json")
+        if (!f.isFile || f.length() > MAX_DRAFT_BYTES) return null
+        return try { fromJson(f.readText()) } catch (e: Exception) { null }
+    }
+
+    // مسودة حقيقية بأقصى السقوف بضعة MB؛ ملف أضخم تالف/
+    // مصنوع وقراءته كاملة في list() كانت تنهار بالذاكرة
+    // قبل أن يصل normalize أصلاً (2.6)
+    private const val MAX_DRAFT_BYTES = 16L * 1024 * 1024
+
+    /** كل المسودات، الأحدث أولاً. التالفة تُتخطى. */
+    fun list(context: Context): List<StudioProject> =
+        (dir(context).listFiles { f -> f.name.endsWith(".json") } ?: emptyArray())
+            .filter { it.length() <= MAX_DRAFT_BYTES }
+            .mapNotNull { f -> try { fromJson(f.readText()) } catch (e: Exception) { null } }
+            .sortedByDescending { it.updatedAt }
+
+    /** عدّ سريع للرئيسية بلا تحليل JSON كل المسودات (3.8). */
+    fun count(context: Context): Int =
+        (dir(context).listFiles { f -> f.name.endsWith(".json") }
+            ?: emptyArray())
+            .count { it.length() in 1..MAX_DRAFT_BYTES }
+
+    fun delete(context: Context, id: String): Boolean =
+        File(dir(context), "${safeId(id)}.json").delete()
+
+    /** إعادة تسمية مسودة محفوظة؛ false إن غابت أو الاسم فارغ. */
+    fun rename(context: Context, id: String, rawName: String): Boolean {
+        val name = DraftOps.validName(rawName) ?: return false
+        val project = load(context, id) ?: return false
+        project.name = name
+        return save(context, project)
+    }
+
+    /**
+     * نسخ مسودة محفوظة نسخة معزولة (DraftOps.duplicate) وحفظها
+     * مسودة مستقلة؛ يعيد النسخة أو null إن غاب الأصل/فشل الحفظ.
+     */
+    fun duplicate(context: Context, id: String): StudioProject? {
+        val source = load(context, id) ?: return null
+        val copy = DraftOps.duplicate(source, System.currentTimeMillis())
+        return if (save(context, copy)) copy else null
+    }
+}
+
+/**
+ * قوالب شخصية (2.5) JSON داخل filesDir/studio_templates، منفصلة
+ * تماماً عن المسودات فلا تختلط بها ولا تظهر بينها.
+ */
+object TemplateStore {
+    private val gson: Gson = GsonBuilder().create()
+
+    private fun dir(context: Context): File =
+        File(context.filesDir, "studio_templates")
+            .apply { if (!exists()) mkdirs() }
+
+    private fun safeId(id: String): String =
+        id.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+            .ifEmpty { newId() }
+
+    @Synchronized
+    fun save(context: Context, template: StudioTemplate): Boolean {
+        template.normalizeTemplate()
+        val safeId = safeId(template.id)
+        template.id = safeId
+        val tmp = File(dir(context), "$safeId.${System.nanoTime()}.tmp")
+        return try {
+            tmp.writeText(gson.toJson(template))
+            val dest = File(dir(context), "$safeId.json")
+            if (!tmp.renameTo(dest)) {
+                tmp.copyTo(dest, overwrite = true)
+                tmp.delete()
+            }
+            true
+        } catch (e: Exception) {
+            tmp.delete()
+            false
+        }
+    }
+
+    /** كل القوالب الشخصية، الأحدث أولاً. التالفة تُتخطى. */
+    fun list(context: Context): List<StudioTemplate> =
+        (dir(context).listFiles { f -> f.name.endsWith(".json") }
+            ?: emptyArray())
+            .filter { it.length() <= 1024L * 1024 }
+            .mapNotNull { f ->
+                try {
+                    gson.fromJson(
+                        f.readText(), StudioTemplate::class.java
+                    )?.apply {
+                        personal = true
+                        normalizeTemplate()
+                    }
+                } catch (e: Exception) {
+                    null
+                }
+            }
+            .sortedByDescending { it.createdAt }
+
+    fun delete(context: Context, id: String): Boolean =
+        File(dir(context), "${safeId(id)}.json").delete()
+}

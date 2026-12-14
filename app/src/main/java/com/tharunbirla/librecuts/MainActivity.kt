@@ -23,50 +23,75 @@ import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.tharunbirla.librecuts.databinding.ActivityMainBinding
 import com.tharunbirla.librecuts.utils.ErrorCode
 import com.tharunbirla.librecuts.utils.setBounceClickListener
-import androidx.lifecycle.lifecycleScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
-    private val selectVideoLauncher =
-        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-            if (uri != null) {
-                try {
-                    val takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION
-                    contentResolver.takePersistableUriPermission(uri, takeFlags)
-                } catch (e: Exception) {
-                    Log.e("VideoSelection", "Could not take persistable permission", e)
-                }
-                Log.d("VideoSelection", "Video selected: $uri")
-                navigateToEditingScreen(uri)
-            } else {
-                Log.e("VideoSelectionError", "No video selected")
-            }
-        }
+    private var currentTab = 0
+    private var appliedTab = -1
+    // «المزيد» تُضخَّم عند أول فتح فقط (4.4) فتفتح الرئيسية أخف؛
+    // مراجع عناصرها تُحفظ هنا بعد التضخيم وتكون null قبلها
+    private var moreRoot: View? = null
+    private var tvExportFolder: TextView? = null
+    private var tvAudioFolder: TextView? = null
+    private var tvSnapshotFolder: TextView? = null
+    private var tvLanguage: TextView? = null
+    private var tvHaptic: TextView? = null
+    private var tvFullscreen: TextView? = null
+    private var tvEncoder: TextView? = null
+    private var switchHaptic: com.google.android.material.materialswitch.MaterialSwitch? = null
+    private var switchFullscreen: com.google.android.material.materialswitch.MaterialSwitch? = null
+    // حارس نقر مزدوج (4.4): نقرتان سريعتان كانتا تكدّسان
+    // محررين/حوارين فوق بعضهما فيضيع المستخدم بين نسختين
+    private var navigating = false
+    private var lastSheetAt = 0L
+    private var shownDraftCount = -1
+    // قائمة اللغات تُبنى مرة لكل لغة واجهة (5.6): فتح الحوار
+    // كان يعيد قراءة إعداد locales وتحليل XML كل مرة
+    private var cachedLanguages: Pair<String, List<LanguageItem>>? = null
 
-    private val openProjectLauncher =
-        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-            if (uri != null) {
-                try {
-                    val takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                    contentResolver.takePersistableUriPermission(uri, takeFlags)
-                } catch (e: Exception) {
-                    Log.e("ProjectSelection", "Could not take persistable permission for project URI", e)
-                }
-                Log.d("ProjectSelection", "Project selected: $uri")
-                val intent = Intent(this, ProjectImportActivity::class.java).apply {
-                    putExtra("PROJECT_URI", uri)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-                }
-                startActivity(intent)
-            } else {
-                Log.e("ProjectSelectionError", "No project selected")
+    /**
+     * إطلاق شاشة مرة واحدة حتى العودة (onResume يحرّر
+     * الحارس). فشل الإطلاق نفسه (6.2) كان يترك الحارس
+     * مقفلاً أو ينهار بالتطبيق؛ صار يحرّره وينبّه بصدق.
+     */
+    private fun launchOnce(block: () -> Unit) {
+        if (navigating) return
+        navigating = true
+        try {
+            block()
+        } catch (e: Exception) {
+            navigating = false
+            Log.e("MainActivity", "Launch failed", e)
+            showToast("تعذّر فتح الشاشة")
+        }
+    }
+
+    /** فتح حوار/ورقة: يمنع التكديس بنقرة مزدوجة فقط. */
+    private fun sheetOnce(block: () -> Unit) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastSheetAt < 500) return
+        lastSheetAt = now
+        try {
+            block()
+        } catch (e: Exception) {
+            Log.e("MainActivity", "Sheet failed", e)
+        }
+    }
+    // تصفح النظام متعدد الاختيار (6.8): كان عنصراً واحداً
+    // فقط رغم أن الاستديو يقبل مقاطع كثيرة، فيعيد المستخدم
+    // الفتح لكل مقطع. السقف نفسه سقف المشاركة ويُعلن قصّه.
+    private val selectVideoLauncher =
+        registerForActivityResult(
+            ActivityResultContracts.OpenMultipleDocuments()
+        ) { uris: List<Uri> ->
+            if (uris.isNotEmpty()) {
+                val routing =
+                    com.tharunbirla.librecuts.utils.ShareRouting
+                if (uris.size > routing.MAX_SHARED) showToast(
+                    "فُتحت أول ${routing.MAX_SHARED} عناصر فقط"
+                )
+                navigateToEditingScreen(uris.take(routing.MAX_SHARED))
             }
         }
 
@@ -79,8 +104,16 @@ class MainActivity : AppCompatActivity() {
                     contentResolver.takePersistableUriPermission(uri, takeFlags)
 
                     val prefs = getSharedPreferences("librecuts_prefs", MODE_PRIVATE)
+                    // المجلد نفسه مجدداً بلا كتابة إعداد عبثية (6.8)
+                    if (!com.tharunbirla.librecuts.utils.HomeLogic
+                            .folderChanged(
+                                prefs.getString("export_directory_uri", null),
+                                uri.toString()
+                            )
+                    ) return@registerForActivityResult
+                    releaseFolderGrant(prefs.getString("export_directory_uri", null), uri)
                     prefs.edit().putString("export_directory_uri", uri.toString()).apply()
-                    updateExportFolderUI(uri, binding.tvCurrentExportFolder, R.string.str_default_movies_librecuts)
+                    tvExportFolder?.let { updateExportFolderUI("export_directory_uri", uri, it, R.string.str_default_movies_librecuts) }
                 } catch (e: Exception) {
                     Log.e("FolderSelectionError", "Error securing permission for URI", e)
                     showToast(getString(R.string.toast_failed_to_set_export_folder))
@@ -97,8 +130,16 @@ class MainActivity : AppCompatActivity() {
                     contentResolver.takePersistableUriPermission(uri, takeFlags)
 
                     val prefs = getSharedPreferences("librecuts_prefs", MODE_PRIVATE)
+                    // المجلد نفسه مجدداً بلا كتابة إعداد عبثية (6.8)
+                    if (!com.tharunbirla.librecuts.utils.HomeLogic
+                            .folderChanged(
+                                prefs.getString("export_audio_directory_uri", null),
+                                uri.toString()
+                            )
+                    ) return@registerForActivityResult
+                    releaseFolderGrant(prefs.getString("export_audio_directory_uri", null), uri)
                     prefs.edit().putString("export_audio_directory_uri", uri.toString()).apply()
-                    updateExportFolderUI(uri, binding.tvCurrentAudioExportFolder, R.string.str_default_music_librecuts)
+                    tvAudioFolder?.let { updateExportFolderUI("export_audio_directory_uri", uri, it, R.string.str_default_music_librecuts) }
                 } catch (e: Exception) {
                     Log.e("FolderSelectionError", "Error securing permission for URI", e)
                     showToast(getString(R.string.toast_failed_to_set_export_folder))
@@ -115,8 +156,16 @@ class MainActivity : AppCompatActivity() {
                     contentResolver.takePersistableUriPermission(uri, takeFlags)
 
                     val prefs = getSharedPreferences("librecuts_prefs", MODE_PRIVATE)
+                    // المجلد نفسه مجدداً بلا كتابة إعداد عبثية (6.8)
+                    if (!com.tharunbirla.librecuts.utils.HomeLogic
+                            .folderChanged(
+                                prefs.getString("export_snapshot_directory_uri", null),
+                                uri.toString()
+                            )
+                    ) return@registerForActivityResult
+                    releaseFolderGrant(prefs.getString("export_snapshot_directory_uri", null), uri)
                     prefs.edit().putString("export_snapshot_directory_uri", uri.toString()).apply()
-                    updateExportFolderUI(uri, binding.tvCurrentSnapshotExportFolder, R.string.str_default_pictures_librecuts)
+                    tvSnapshotFolder?.let { updateExportFolderUI("export_snapshot_directory_uri", uri, it, R.string.str_default_pictures_librecuts) }
                 } catch (e: Exception) {
                     Log.e("FolderSelectionError", "Error securing permission for URI", e)
                     showToast(getString(R.string.toast_failed_to_set_export_folder))
@@ -124,164 +173,276 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+    /**
+     * تحرير إذن SAF الدائم لمجلد لم يعد مستعملاً (5.0): تغيير
+     * المجلد أو إعادته للافتراضي كان يترك الإذن القديم محجوزاً
+     * للأبد، والأذونات الدائمة محدودة العدد عند النظام.
+     */
+    private fun releaseFolderGrant(oldRaw: String?, keep: Uri? = null) {
+        val old = oldRaw?.let { try { Uri.parse(it) } catch (e: Exception) { null } }
+            ?: return
+        if (old == keep) return
+        try {
+            contentResolver.releasePersistableUriPermission(
+                old,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        } catch (e: Exception) { }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Laqta is Arabic-first: default to Arabic/RTL unless the
+        // user picked a language. A flag remembers the pick, so
+        // choosing "system default" (empty locales) sticks instead
+        // of being forced back to Arabic on the next launch (3.2).
+        val langPrefs = getSharedPreferences("librecuts_prefs", MODE_PRIVATE)
+        if (!langPrefs.getBoolean("language_chosen", false)) {
+            if (AppCompatDelegate.getApplicationLocales().isEmpty) {
+                AppCompatDelegate.setApplicationLocales(
+                    LocaleListCompat.forLanguageTags("ar")
+                )
+            }
+            langPrefs.edit().putBoolean("language_chosen", true).apply()
+        }
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(binding.root) { v, insets ->
+            val nav = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.navigationBars())
+            v.setPadding(v.paddingLeft, v.paddingTop, v.paddingRight, nav.bottom)
+            insets
+        }
 
         binding.btnImport.setBounceClickListener {
             Log.d("ButtonClick", "Launching video selection.")
             selectVideo()
         }
 
-        binding.btnOpenProject.setBounceClickListener {
-            Log.d("ButtonClick", "Launching project selection.")
-            openProjectLauncher.launch(arrayOf("*/*"))
+        binding.btnPhoto.setBounceClickListener {
+            launchOnce { startActivity(Intent(this, PhotoEditorActivity::class.java)) }
         }
 
-        // Initialize bottom navigation tab backgrounds
-        val attrs = intArrayOf(android.R.attr.selectableItemBackgroundBorderless)
-        val ta = obtainStyledAttributes(attrs)
-        val inactiveBg = ta.getDrawable(0)
-        ta.recycle()
-        binding.tabSettings.background = inactiveBg
-        binding.tabAbout.background = inactiveBg
+        binding.btnCollage.setBounceClickListener {
+            launchOnce { startActivity(Intent(this, CollageActivity::class.java)) }
+        }
+
+        binding.btnTemplates.setBounceClickListener {
+            launchOnce {
+                startActivity(
+                    Intent(this, com.tharunbirla.librecuts.studio.StudioActivity::class.java)
+                        .putExtra(com.tharunbirla.librecuts.studio.StudioActivity.EXTRA_OPEN_TEMPLATES, true)
+                )
+            }
+        }
+
+        binding.btnOpenProject.setBounceClickListener {
+            // بطاقة المسودات تفتح مسودات استديو الفيديو الجديد
+            launchOnce {
+                startActivity(
+                    Intent(this, com.tharunbirla.librecuts.studio.StudioActivity::class.java)
+                        .putExtra(com.tharunbirla.librecuts.studio.StudioActivity.EXTRA_OPEN_DRAFTS, true)
+                )
+            }
+        }
+
+        binding.tabMore.background = inactiveTabBg
 
         // Setup bottom navigation tab switching
         binding.tabHome.setBounceClickListener {
             switchTab(0)
         }
         
-        binding.tabSettings.setBounceClickListener {
+        binding.tabMore.setBounceClickListener {
             switchTab(1)
         }
+        // منطقة اللمس نصف الشريط كله (6.8): النقر بجانب
+        // حبة التبويب الصغيرة كان لا يفعل شيئاً رغم أنه
+        // داخل نصف التبويب بصرياً
+        binding.tabHomeArea.setOnClickListener { switchTab(0) }
+        binding.tabMoreArea.setOnClickListener { switchTab(1) }
+        // استعادة التبويب بعد تدوير/إعادة إنشاء (3.8): كان
+        // المستخدم في «المزيد» فيرجع للرئيسية فجأة
+        switchTab(savedInstanceState?.getInt("current_tab", 0) ?: 0)
+        // رجوع من «المزيد» يعود للرئيسية لا يخرج من التطبيق
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : androidx.activity.OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    if (currentTab != 0) switchTab(0)
+                    else {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
+                }
+            }
+        )
 
-        binding.tabAbout.setBounceClickListener {
-            switchTab(2)
+        // وسائط مشاركة/فتح خارجي: عند الإنشاء الطازج فقط (5.0).
+        // إعادة الإنشاء (تدوير/وضع ليلي/قتل عملية) كانت تعيد
+        // فتح المحرر نفسه فوق المستخدم كل مرة لأن intent باقٍ.
+        if (savedInstanceState == null) handleIntent(intent)
+        // ورقة منتقي نجت من إعادة الإنشاء: مستمعاها كانا
+        // لامدا في النسخة القديمة فيضيعان، ونقر عنصر يغلق
+        // الورقة بصمت بلا فتح شيء (6.2) — يُعاد ربطهما
+        (supportFragmentManager
+            .findFragmentByTag("MediaPickerBottomSheet")
+            as? com.tharunbirla.librecuts.customviews
+                .MediaPickerBottomSheet)?.let { bindPicker(it) }
+
+    }
+
+    /** تضخيم «المزيد» وربط إعداداتها عند أول فتح فقط (4.4). */
+    private fun ensureMore() {
+        if (moreRoot != null) return
+        val root = binding.moreStub.inflate()
+        moreRoot = root
+        tvExportFolder = root.findViewById(R.id.tvCurrentExportFolder)
+        tvAudioFolder = root.findViewById(R.id.tvCurrentAudioExportFolder)
+        tvSnapshotFolder = root.findViewById(R.id.tvCurrentSnapshotExportFolder)
+        tvLanguage = root.findViewById(R.id.tvCurrentLanguage)
+        tvHaptic = root.findViewById(R.id.tvCurrentHapticFeedback)
+        tvFullscreen = root.findViewById(R.id.tvCurrentFullscreenEditor)
+        tvEncoder = root.findViewById(R.id.tvCurrentDefaultEncoder)
+        switchHaptic = root.findViewById(R.id.switchHapticFeedback)
+        switchFullscreen = root.findViewById(R.id.switchFullscreenEditor)
+        val prefs = getSharedPreferences("librecuts_prefs", MODE_PRIVATE)
+        root.findViewById<View>(R.id.btnChangeExportFolder).setBounceClickListener {
+            tvExportFolder?.let {
+                showFolderDialog("export_directory_uri", selectFolderLauncher, it,
+                    R.string.str_default_movies_librecuts)
+            }
         }
-        
-        // Setup Settings Actions
-        binding.btnChangeExportFolder.setBounceClickListener {
-            selectFolderLauncher.launch(null)
+        root.findViewById<View>(R.id.btnChangeAudioExportFolder).setBounceClickListener {
+            tvAudioFolder?.let {
+                showFolderDialog("export_audio_directory_uri",
+                    selectAudioFolderLauncher, it,
+                    R.string.str_default_music_librecuts)
+            }
         }
-        binding.btnChangeAudioExportFolder.setBounceClickListener {
-            selectAudioFolderLauncher.launch(null)
+        root.findViewById<View>(R.id.btnChangeSnapshotExportFolder).setBounceClickListener {
+            tvSnapshotFolder?.let {
+                showFolderDialog("export_snapshot_directory_uri",
+                    selectSnapshotFolderLauncher, it,
+                    R.string.str_default_pictures_librecuts)
+            }
         }
-        binding.btnChangeSnapshotExportFolder.setBounceClickListener {
-            selectSnapshotFolderLauncher.launch(null)
-        }
-        binding.btnChangeLanguage.setBounceClickListener {
+        root.findViewById<View>(R.id.btnChangeLanguage).setBounceClickListener {
             showLanguageDialog()
         }
-        
-        binding.btnCheckForUpdates.setBounceClickListener {
-            checkForUpdates()
+        root.findViewById<View>(R.id.btnOpenSourceLicenses).setBounceClickListener {
+            launchOnce {
+                com.mikepenz.aboutlibraries.LibsBuilder()
+                    .withActivityTitle(getString(R.string.str_open_source_licenses))
+                    .withSearchEnabled(true)
+                    .start(this)
+            }
         }
-        
-        binding.btnOpenSourceLicenses.setBounceClickListener {
-            com.mikepenz.aboutlibraries.LibsBuilder()
-                .withActivityTitle(getString(R.string.str_open_source_licenses))
-                .withSearchEnabled(true)
-                .start(this)
-        }
-        
-        // Initialize Settings UI
-        val prefs = getSharedPreferences("librecuts_prefs", MODE_PRIVATE)
-        val savedUriString = prefs.getString("export_directory_uri", null)
-        if (savedUriString != null) {
-            updateExportFolderUI(Uri.parse(savedUriString), binding.tvCurrentExportFolder, R.string.str_default_movies_librecuts)
-        } else {
-            updateExportFolderUI(null, binding.tvCurrentExportFolder, R.string.str_default_movies_librecuts)
-        }
-
-        val savedAudioUriString = prefs.getString("export_audio_directory_uri", null)
-        if (savedAudioUriString != null) {
-            updateExportFolderUI(Uri.parse(savedAudioUriString), binding.tvCurrentAudioExportFolder, R.string.str_default_music_librecuts)
-        } else {
-            updateExportFolderUI(null, binding.tvCurrentAudioExportFolder, R.string.str_default_music_librecuts)
-        }
-
-        val savedSnapshotUriString = prefs.getString("export_snapshot_directory_uri", null)
-        if (savedSnapshotUriString != null) {
-            updateExportFolderUI(Uri.parse(savedSnapshotUriString), binding.tvCurrentSnapshotExportFolder, R.string.str_default_pictures_librecuts)
-        } else {
-            updateExportFolderUI(null, binding.tvCurrentSnapshotExportFolder, R.string.str_default_pictures_librecuts)
-        }
-
+        refreshFolderStates()
         updateLanguageUI()
-
-        // Initialize Haptic Feedback preference
         updateHapticFeedbackUI()
-
-        binding.btnToggleHapticFeedback.setBounceClickListener {
+        root.findViewById<View>(R.id.btnToggleHapticFeedback).setBounceClickListener {
             val current = prefs.getBoolean("haptic_feedback", true)
             prefs.edit().putBoolean("haptic_feedback", !current).apply()
             updateHapticFeedbackUI()
         }
-
-        // Initialize Fullscreen Editor preference
         updateFullscreenEditorUI()
-
-        binding.btnToggleFullscreenEditor.setBounceClickListener {
-            val current = prefs.getBoolean("fullscreen_editor", true)
+        root.findViewById<View>(R.id.btnToggleFullscreenEditor).setBounceClickListener {
+            val current = prefs.getBoolean("fullscreen_editor", false)
             prefs.edit().putBoolean("fullscreen_editor", !current).apply()
             updateFullscreenEditorUI()
         }
-
-        // Initialize Default Encoder preference
         updateEncoderUI()
-
-        binding.btnChangeDefaultEncoder.setBounceClickListener {
+        root.findViewById<View>(R.id.btnChangeDefaultEncoder).setBounceClickListener {
             showEncoderDialog()
         }
-
-        // Set dynamic About version tag
         try {
             val pInfo = packageManager.getPackageInfo(packageName, 0)
-            binding.tvAboutVersion.text = "v${pInfo.versionName}"
+            root.findViewById<TextView>(R.id.tvAboutVersion).text = "v${pInfo.versionName}"
         } catch (e: Exception) {
-            binding.tvAboutVersion.text = "v1.0-beta5"
+            root.findViewById<TextView>(R.id.tvAboutVersion).text = "Laqta"
         }
-
-        // Setup GitHub and Translation button listeners
-        binding.btnStarGithub.setBounceClickListener {
+        // أصل المشروع مفتوح المصدر، مُسمّى بصدق (3.2)
+        root.findViewById<View>(R.id.btnOriginGithub).setBounceClickListener {
             openUrl("https://github.com/tharunbirla/LibreCuts")
         }
-        binding.btnTranslate.setBounceClickListener {
-            openUrl("https://hosted.weblate.org/engage/librecuts/")
-        }
-        binding.btnReportBug.setBounceClickListener {
-            openUrl("https://github.com/tharunbirla/LibreCuts/issues")
-        }
-        binding.btnSponsor.setBounceClickListener {
-            openUrl("https://github.com/sponsors/tharunbirla")
-        }
-
-        // Onboarding / Welcome Dialog
-        val isFirstLaunch = prefs.getBoolean("first_launch_v1", true)
-        if (isFirstLaunch) {
-            showOnboardingDialog(prefs)
-        }
-
-        // Handle shared/intent videos
-        handleIntent(intent)
     }
 
-    private fun updateExportFolderUI(uri: Uri?, textView: TextView, defaultStringResId: Int) {
+    private fun updateExportFolderUI(
+        prefKey: String, uri: Uri?, textView: TextView,
+        defaultStringResId: Int, usable: Boolean? = null
+    ) {
         if (uri == null) {
-            textView.text = getString(defaultStringResId)
-        } else {
-            try {
-                val path = uri.lastPathSegment?.split(":")?.lastOrNull()
-                if (!path.isNullOrEmpty()) {
-                    textView.text = path
-                } else {
-                    textView.text = getString(R.string.str_custom_directory)
-                }
-            } catch (e: Exception) {
-                textView.text = getString(R.string.str_custom_directory)
-            }
+            val def = getString(defaultStringResId)
+            if (textView.text?.toString() != def) textView.text = def
+            return
         }
+        val path = try {
+            uri.lastPathSegment?.split(":")?.lastOrNull()
+        } catch (e: Exception) { null }
+        val name = if (!path.isNullOrEmpty()) path
+            else getString(R.string.str_custom_directory)
+        // حالة صادقة (3.8): مجلد سُحب إذنه لا يظهر كأنه سليم
+        val shown = if (usable ?: com.tharunbirla.librecuts
+                .utils.ExportFolders.isCustomUsable(this, prefKey)
+        ) name else getString(R.string.str_folder_unavailable, name)
+        if (textView.text?.toString() != shown) textView.text = shown
+    }
+
+    /** حالات مجلدات «المزيد» — فقط إن ضُخّمت أصلاً (4.4). */
+    private fun refreshFolderStates() {
+        if (moreRoot == null) return
+        val prefs = getSharedPreferences("librecuts_prefs", MODE_PRIVATE)
+        // أذونات دائمة تُجلب مرة للمجلدات الثلاثة (6.8)
+        // بدل جلبها من النظام مع كل مجلد عند كل عودة
+        val usable = com.tharunbirla.librecuts.utils
+            .ExportFolders.usableCustomKeys(
+                this,
+                listOf(
+                    "export_directory_uri",
+                    "export_audio_directory_uri",
+                    "export_snapshot_directory_uri"
+                )
+            )
+        fun folder(key: String, tv: TextView?, def: Int) {
+            tv ?: return
+            val raw = prefs.getString(key, null)
+            updateExportFolderUI(
+                key, raw?.let { Uri.parse(it) }, tv, def,
+                usable = raw == null || key in usable
+            )
+        }
+        folder("export_directory_uri", tvExportFolder,
+            R.string.str_default_movies_librecuts)
+        folder("export_audio_directory_uri", tvAudioFolder,
+            R.string.str_default_music_librecuts)
+        folder("export_snapshot_directory_uri", tvSnapshotFolder,
+            R.string.str_default_pictures_librecuts)
+    }
+
+    /**
+     * تحديث ما يُرى فقط (5.0): عدّ المسودات إن كانت الرئيسية
+     * ظاهرة، وحالات المجلدات إن كانت «المزيد» ظاهرة — لا فحص
+     * قرص/أذونات لتبويب مخفي عند كل عودة. تبديل التبويب يحدّث
+     * ما صار ظاهراً.
+     */
+    private fun refreshHomeStates() {
+        if (!::binding.isInitialized) return
+        if (currentTab != 0) { refreshFolderStates(); return }
+        val n = com.tharunbirla.librecuts.studio.DraftStore.count(this)
+        if (n == shownDraftCount) return
+        shownDraftCount = n
+        binding.tvDraftsDesc.text = when {
+            n == 0 -> getString(R.string.laqta_drafts_desc)
+            n == 1 -> getString(R.string.str_drafts_one)
+            else -> getString(R.string.str_drafts_many, n)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        navigating = false
+        refreshHomeStates()
     }
 
     private data class LanguageItem(
@@ -290,6 +451,10 @@ class MainActivity : AppCompatActivity() {
     )
 
     private fun getAvailableLanguages(): List<LanguageItem> {
+        val cacheKey = AppCompatDelegate.getApplicationLocales()
+            .toLanguageTags() + "|" +
+            java.util.Locale.getDefault().toLanguageTag()
+        cachedLanguages?.let { if (it.first == cacheKey) return it.second }
         val result = mutableListOf<LanguageItem>()
         result.add(LanguageItem("", getString(R.string.str_system_default)))
 
@@ -333,7 +498,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (tags.isEmpty()) {
-            tags.addAll(listOf("en", "de", "et", "sk", "pt-BR"))
+            // كل اللغات المشحونة فعلاً (5.0): القائمة الاحتياطية
+            // القديمة بلا العربية أصلاً، فلو فشل مصدرا الإعداد
+            // لما أمكن إعادة اختيار العربية من «المزيد».
+            tags.addAll(listOf(
+                "ar", "en", "cs", "de", "el", "es", "et", "hi",
+                "in", "it", "nl", "pt-BR", "ru", "sk", "ta",
+                "tr", "zh-CN"
+            ))
         }
 
         val items = tags.map { tag ->
@@ -348,57 +520,73 @@ class MainActivity : AppCompatActivity() {
         }.sortedBy { it.displayName.lowercase() }
 
         result.addAll(items)
+        cachedLanguages = cacheKey to result
         return result
+    }
+
+    private fun setTextIfChanged(tv: TextView?, value: String) {
+        if (tv != null && tv.text?.toString() != value) tv.text = value
     }
 
     private fun updateLanguageUI() {
         val currentLocales = AppCompatDelegate.getApplicationLocales()
         if (currentLocales.isEmpty) {
-            binding.tvCurrentLanguage.text = getString(R.string.str_system_default)
+            setTextIfChanged(
+                tvLanguage, getString(R.string.str_system_default)
+            )
         } else {
             val locale = currentLocales.get(0)
             val tag = locale?.toLanguageTag() ?: ""
             val name = when (tag.lowercase()) {
                 "pt-br" -> "Português (Brasil)"
+                "zh-cn" -> "中文 (简体)"
+                "zh-tw" -> "中文 (繁體)"
                 else -> locale?.getDisplayName(locale)?.replaceFirstChar { if (it.isLowerCase()) it.titlecase(locale) else it.toString() }
             }
-            binding.tvCurrentLanguage.text = name ?: getString(R.string.str_system_default)
+            setTextIfChanged(
+                tvLanguage,
+                name ?: getString(R.string.str_system_default)
+            )
         }
     }
 
     private fun updateHapticFeedbackUI() {
         val prefs = getSharedPreferences("librecuts_prefs", MODE_PRIVATE)
         val isEnabled = prefs.getBoolean("haptic_feedback", true)
-        binding.tvCurrentHapticFeedback.text = if (isEnabled) {
-            getString(R.string.str_haptic_enabled_desc)
-        } else {
-            getString(R.string.str_haptic_disabled_desc)
+        if (switchHaptic?.isChecked != isEnabled) {
+            switchHaptic?.isChecked = isEnabled
         }
+        setTextIfChanged(tvHaptic, getString(
+            if (isEnabled) R.string.str_haptic_enabled_desc
+            else R.string.str_haptic_disabled_desc
+        ))
     }
 
     private fun updateFullscreenEditorUI() {
         val prefs = getSharedPreferences("librecuts_prefs", MODE_PRIVATE)
-        val isFullscreen = prefs.getBoolean("fullscreen_editor", true)
-        binding.tvCurrentFullscreenEditor.text = if (isFullscreen) {
-            getString(R.string.str_fullscreen_enabled_desc)
-        } else {
-            getString(R.string.str_fullscreen_disabled_desc)
+        val isFullscreen = prefs.getBoolean("fullscreen_editor", false)
+        if (switchFullscreen?.isChecked != isFullscreen) {
+            switchFullscreen?.isChecked = isFullscreen
         }
+        setTextIfChanged(tvFullscreen, getString(
+            if (isFullscreen) R.string.str_fullscreen_enabled_desc
+            else R.string.str_fullscreen_disabled_desc
+        ))
     }
 
     private fun updateEncoderUI() {
         val prefs = getSharedPreferences("librecuts_prefs", MODE_PRIVATE)
-        val defaultEncoder = prefs.getString("default_encoder", "hardware") ?: "hardware"
-        if (defaultEncoder == "software") {
-            binding.tvCurrentDefaultEncoder.text = getString(R.string.str_encoder_software)
-        } else {
-            binding.tvCurrentDefaultEncoder.text = getString(R.string.str_encoder_hardware)
-        }
+        val defaultEncoder = prefs.getString("default_encoder", "software") ?: "software"
+        setTextIfChanged(tvEncoder, getString(
+            if (defaultEncoder == "software") {
+                R.string.str_encoder_software
+            } else R.string.str_encoder_hardware
+        ))
     }
 
-    private fun showEncoderDialog() {
+    private fun showEncoderDialog() = sheetOnce {
         val prefs = getSharedPreferences("librecuts_prefs", MODE_PRIVATE)
-        val currentEncoder = prefs.getString("default_encoder", "hardware") ?: "hardware"
+        val currentEncoder = prefs.getString("default_encoder", "software") ?: "software"
         val options = arrayOf(
             getString(R.string.str_encoder_hardware),
             getString(R.string.str_encoder_software)
@@ -407,17 +595,25 @@ class MainActivity : AppCompatActivity() {
 
         MaterialAlertDialogBuilder(this)
             .setTitle(R.string.str_default_encoder)
+            .setMessage(R.string.str_encoder_hardware_desc)
             .setSingleChoiceItems(options, selectedIndex) { dialog, which ->
                 val chosenEncoder = if (which == 1) "software" else "hardware"
-                prefs.edit().putString("default_encoder", chosenEncoder).apply()
-                updateEncoderUI()
+                // اختيار الحالي نفسه بلا كتابة إعداد بلا أثر (6.2)
+                if (com.tharunbirla.librecuts.utils.HomeLogic
+                        .encoderChanged(currentEncoder, chosenEncoder)
+                ) {
+                    prefs.edit()
+                        .putString("default_encoder", chosenEncoder)
+                        .apply()
+                    updateEncoderUI()
+                }
                 dialog.dismiss()
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
     }
 
-    private fun showLanguageDialog() {
+    private fun showLanguageDialog() = sheetOnce {
         val dialog = BottomSheetDialog(this)
         val view = layoutInflater.inflate(R.layout.language_bottom_sheet_dialog, null)
         dialog.setContentView(view)
@@ -449,11 +645,21 @@ class MainActivity : AppCompatActivity() {
             ivCheck.visibility = if (isSelected) View.VISIBLE else View.GONE
 
             itemView.setBounceClickListener {
+                // اللغة الحالية نفسها: إغلاق فقط، بلا إعادة
+                // إنشاء الرئيسية كلها بلا تغيير (6.2)
+                if (com.tharunbirla.librecuts.utils.HomeLogic
+                        .isCurrentLanguage(currentTag, item.tag)
+                ) {
+                    dialog.dismiss()
+                    return@setBounceClickListener
+                }
                 val appLocale = if (item.tag.isEmpty()) {
                     LocaleListCompat.getEmptyLocaleList()
                 } else {
                     LocaleListCompat.forLanguageTags(item.tag)
                 }
+                getSharedPreferences("librecuts_prefs", MODE_PRIVATE)
+                    .edit().putBoolean("language_chosen", true).apply()
                 AppCompatDelegate.setApplicationLocales(appLocale)
                 updateLanguageUI()
                 dialog.dismiss()
@@ -465,98 +671,176 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
-    private fun switchTab(tabIndex: Int) {
-        val activeBg = ContextCompat.getDrawable(this, R.drawable.bg_nav_active_pill)
-        val attrs = intArrayOf(android.R.attr.selectableItemBackgroundBorderless)
+    // مخزنة مرة واحدة: تبديل التبويب لا يخصص شيئاً (خفة الحركة)
+    private val activeTabBg by lazy {
+        ContextCompat.getDrawable(this, R.drawable.bg_nav_active_pill)
+    }
+    private val inactiveTabBg by lazy {
+        val attrs = intArrayOf(
+            android.R.attr.selectableItemBackgroundBorderless
+        )
         val ta = obtainStyledAttributes(attrs)
-        val inactiveBg = ta.getDrawable(0)
+        val bg = ta.getDrawable(0)
         ta.recycle()
-
-        val activeColor = ContextCompat.getColor(this, R.color.colorPrimary)
-        val inactiveColor = ContextCompat.getColor(this, R.color.inactiveTool)
-
-        // Reset all tabs to inactive
-        binding.layoutHomeContent.visibility = View.GONE
-        binding.layoutSettingsContent.visibility = View.GONE
-        binding.layoutAboutContent.visibility = View.GONE
-
-        binding.tabHome.background = inactiveBg
-        binding.ivHome.setColorFilter(inactiveColor)
-        binding.tvHomeLabel.setTextColor(inactiveColor)
-
-        binding.tabSettings.background = inactiveBg
-        binding.ivSettings.setColorFilter(inactiveColor)
-        binding.tvSettingsLabel.setTextColor(inactiveColor)
-
-        binding.tabAbout.background = inactiveBg
-        binding.ivAbout.setColorFilter(inactiveColor)
-        binding.tvAboutLabel.setTextColor(inactiveColor)
-
-        when (tabIndex) {
-            0 -> {
-                binding.layoutHomeContent.visibility = View.VISIBLE
-                binding.tabHome.background = activeBg
-                binding.ivHome.setColorFilter(activeColor)
-                binding.tvHomeLabel.setTextColor(activeColor)
-            }
-            1 -> {
-                binding.layoutSettingsContent.visibility = View.VISIBLE
-                binding.tabSettings.background = activeBg
-                binding.ivSettings.setColorFilter(activeColor)
-                binding.tvSettingsLabel.setTextColor(activeColor)
-            }
-            2 -> {
-                binding.layoutAboutContent.visibility = View.VISIBLE
-                binding.tabAbout.background = activeBg
-                binding.ivAbout.setColorFilter(activeColor)
-                binding.tvAboutLabel.setTextColor(activeColor)
-            }
-        }
+        bg
+    }
+    private val activeTabColor by lazy {
+        ContextCompat.getColor(this, R.color.colorPrimary)
+    }
+    private val inactiveTabColor by lazy {
+        ContextCompat.getColor(this, R.color.inactiveTool)
     }
 
-    private fun openUrl(url: String) {
-        try {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-            startActivity(intent)
-        } catch (e: Exception) {
-            showToast("Unable to open link")
-        }
+    private fun switchTab(tabIndex: Int) {
+        if (tabIndex == appliedTab) return
+        val firstApply = appliedTab == -1
+        appliedTab = tabIndex
+        currentTab = tabIndex
+        val home = tabIndex == 0
+        if (!home) ensureMore()
+        binding.layoutHomeContent.visibility =
+            if (home) View.VISIBLE else View.GONE
+        moreRoot?.visibility = if (home) View.GONE else View.VISIBLE
+        binding.tabHome.isSelected = home
+        binding.tabMore.isSelected = !home
+        binding.tabHome.background =
+            if (home) activeTabBg else inactiveTabBg
+        binding.ivHome.setColorFilter(
+            if (home) activeTabColor else inactiveTabColor
+        )
+        binding.tvHomeLabel.setTextColor(
+            if (home) activeTabColor else inactiveTabColor
+        )
+        // أول تطبيق في onCreate يليه onResume المحدّث أصلاً
+        if (!firstApply) refreshHomeStates()
+        binding.tabMore.background =
+            if (home) inactiveTabBg else activeTabBg
+        binding.ivMore.setColorFilter(
+            if (home) inactiveTabColor else activeTabColor
+        )
+        binding.tvMoreLabel.setTextColor(
+            if (home) inactiveTabColor else activeTabColor
+        )
     }
 
-
-
-
-
-    private fun selectVideo() {
-        Log.d("VideoSelection", "Launching video picker.")
-        val picker = com.tharunbirla.librecuts.customviews.MediaPickerBottomSheet().apply {
-            initialMediaType = com.tharunbirla.librecuts.customviews.MediaPickerBottomSheet.MediaType.VIDEO
-            showCategoryTabs = true
-            showAudioTab = false
-            onMediaSelectedListener = { uri ->
-                try {
-                    val takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION
-                    contentResolver.takePersistableUriPermission(uri, takeFlags)
-                } catch (e: Exception) {
-                    Log.d("VideoSelection", "Could not take persistable permission: ${e.message}")
+    /** اختيار مجلد تصدير أو إعادته للافتراضي (لم يكن ممكناً). */
+    private fun showFolderDialog(
+        prefKey: String,
+        launcher: ActivityResultLauncher<Uri?>,
+        textView: TextView,
+        defaultStringResId: Int
+    ) = sheetOnce {
+        val prefs = getSharedPreferences("librecuts_prefs", MODE_PRIVATE)
+        val hasCustom = prefs.getString(prefKey, null) != null
+        val options = if (hasCustom) {
+            arrayOf(
+                getString(R.string.str_choose_folder),
+                getString(R.string.str_reset_default_folder)
+            )
+        } else {
+            arrayOf(getString(R.string.str_choose_folder))
+        }
+        MaterialAlertDialogBuilder(this)
+            .setItems(options) { _, which ->
+                if (which == 0) {
+                    launcher.launch(null)
+                } else {
+                    releaseFolderGrant(prefs.getString(prefKey, null))
+                    prefs.edit().remove(prefKey).apply()
+                    updateExportFolderUI(prefKey, null, textView, defaultStringResId)
                 }
-                navigateToEditingScreen(uri)
             }
-            onBrowseSystemFoldersRequested = {
-                selectVideoLauncher.launch(arrayOf("video/*", "image/*"))
-            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun openUrl(url: String) = launchOnce {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (e: Exception) {
+            navigating = false
+            showToast("تعذّر فتح الرابط")
         }
+    }
+
+
+
+
+
+    /** مستمعا المنتقي: يُربطان عند الإنشاء وبعد إعادة إنشاء الورقة. */
+    private fun bindPicker(
+        picker: com.tharunbirla.librecuts.customviews
+            .MediaPickerBottomSheet
+    ) {
+        picker.onMediaSelectedListener = { uri ->
+            try {
+                val takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+                contentResolver.takePersistableUriPermission(uri, takeFlags)
+            } catch (e: Exception) {
+                Log.d("VideoSelection", "Could not take persistable permission: ${e.message}")
+            }
+            navigateToEditingScreen(uri)
+        }
+        picker.onBrowseSystemFoldersRequested = {
+            selectVideoLauncher.launch(arrayOf("video/*", "image/*"))
+        }
+    }
+
+    private fun selectVideo() = sheetOnce {
+        // ورقة مفتوحة أصلاً لا تُكدَّس فوقها ثانية (5.0): حارس
+        // 500ms وحده لا يمنع نقرة لاحقة أثناء فتح الورقة
+        if (supportFragmentManager.findFragmentByTag("MediaPickerBottomSheet") != null) return@sheetOnce
+        Log.d("VideoSelection", "Launching video picker.")
+        val picker = com.tharunbirla.librecuts.customviews
+            .MediaPickerBottomSheet.newInstance(
+                com.tharunbirla.librecuts.customviews
+                    .MediaPickerBottomSheet.MediaType.VIDEO,
+                showTabs = true, showAudio = false
+            )
+        bindPicker(picker)
         picker.show(supportFragmentManager, "MediaPickerBottomSheet")
     }
 
-    private fun navigateToEditingScreen(videoUri: Uri) {
-        Log.d("Navigation", "Navigating to editing screen with URI: $videoUri")
-        val intent = Intent(this, VideoEditingActivity::class.java).apply {
-            putExtra("VIDEO_URI", videoUri)
-            data = videoUri
+
+    private fun navigateToEditingScreen(videoUri: Uri) =
+        navigateToEditingScreen(listOf(videoUri))
+
+    private fun navigateToEditingScreen(uris: List<Uri>) = launchOnce {
+        if (uris.isEmpty()) { navigating = false; return@launchOnce }
+        // إذن دائم إن أتاحه المزوّد (مستندات) فتبقى المسودة
+        // قابلة للفتح لاحقاً؛ منح المشاركة المؤقتة ترفض بصمت
+        uris.forEach { uri ->
+            try {
+                contentResolver.takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (e: Exception) { }
+        }
+        val intent = Intent(this, com.tharunbirla.librecuts.studio.StudioActivity::class.java).apply {
+            putExtra("VIDEO_URI", uris[0])
+            if (uris.size > 1) putParcelableArrayListExtra(
+                com.tharunbirla.librecuts.studio.StudioActivity
+                    .EXTRA_VIDEO_URIS,
+                ArrayList(uris)
+            )
+            data = uris[0]
+            // منح القراءة ينتقل عبر ClipData لكل العناصر،
+            // لا عبر الإضافات وحدها (5.6)
+            clipData = android.content.ClipData.newUri(
+                contentResolver, "laqta-shared", uris[0]
+            ).apply {
+                uris.drop(1).forEach {
+                    addItem(android.content.ClipData.Item(it))
+                }
+            }
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         startActivity(intent)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt("current_tab", currentTab)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -565,76 +849,90 @@ class MainActivity : AppCompatActivity() {
         handleIntent(intent)
     }
 
+    /**
+     * وسائط مشاركة/فتح خارجي (5.6): مفرد ومتعدد، من
+     * EXTRA_STREAM أو ClipData أو data، ونوع كل عنصر يُحلّ
+     * من مزوّده عند غموض نوع intent (عام/غائب) بدل ابتلاع
+     * المشاركة بصمت. صورة واحدة لمحرر الصور، والباقي
+     * للاستديو كمقاطع، ولا وسيط صالح = تنبيه صادق.
+     */
     private fun handleIntent(intent: Intent?) {
         if (intent == null) return
-        val action = intent.action
-        val type = intent.type
-
-        if (Intent.ACTION_SEND == action && type != null) {
-            if (type.startsWith("video/") || type.startsWith("image/")) {
-                (intent.getParcelableExtra<Parcelable>(Intent.EXTRA_STREAM) as? Uri)?.let { uri ->
-                    Log.d("SharedVideo", "Received SEND intent with media URI: $uri")
-                    navigateToEditingScreen(uri)
+        val action = intent.action ?: return
+        if (action != Intent.ACTION_SEND &&
+            action != Intent.ACTION_SEND_MULTIPLE &&
+            action != Intent.ACTION_VIEW &&
+            action != Intent.ACTION_EDIT
+        ) return
+        // مجموعة مرتبة لا قائمة (6.8): فحص الاحتواء الخطي
+        // مع مشاركة كبيرة كان تربيعياً قبل أي قصّ
+        val uriSet = linkedSetOf<Uri>()
+        fun add(uri: Uri?) {
+            if (uri != null) uriSet.add(uri)
+        }
+        @Suppress("DEPRECATION")
+        when (action) {
+            Intent.ACTION_SEND ->
+                add(intent.getParcelableExtra<Parcelable>(
+                    Intent.EXTRA_STREAM) as? Uri)
+            Intent.ACTION_SEND_MULTIPLE ->
+                intent.getParcelableArrayListExtra<Parcelable>(
+                    Intent.EXTRA_STREAM
+                )?.forEach { add(it as? Uri) }
+            else -> add(intent.data)
+        }
+        intent.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) add(clip.getItemAt(i).uri)
+        }
+        // يُستهلك intent مرة واحدة (5.0) فلا يعيد فتح المحرر
+        // عند أي إعادة إنشاء لاحقة للرئيسية
+        setIntent(Intent())
+        val uris = uriSet.toList()
+        val routing = com.tharunbirla.librecuts.utils.ShareRouting
+        // فحص محدود (6.8): حلّ نوع كل عنصر IPC على الخيط
+        // الرئيسي، فيتوقف بعد تجاوز سقف القبول أو حد
+        // الفحص بدل تجميد الفتح بمشاركة ضخمة
+        val typed = mutableListOf<Pair<Uri, String?>>()
+        var scanned = 0
+        for (uri in uris) {
+            if (routing.scanEnough(typed.size, scanned)) break
+            scanned++
+            val declared = intent.type
+            val type = if (routing.isMediaType(declared) &&
+                uris.size == 1
+            ) declared else try {
+                contentResolver.getType(uri) ?: declared
+            } catch (e: Exception) { declared }
+            if (routing.isMediaType(type)) typed.add(uri to type)
+        }
+        val truncatedScan = scanned < uris.size
+        when (routing.destination(typed.map { it.second })) {
+            com.tharunbirla.librecuts.utils.ShareRouting.Destination.NONE ->
+                showToast("تعذّر فتح هذا الملف في لقطة")
+            com.tharunbirla.librecuts.utils.ShareRouting.Destination.PHOTO_EDITOR -> {
+                if (truncatedScan) showToast(
+                    "فُتح أول عنصر صالح فقط"
+                )
+                launchOnce {
+                startActivity(
+                    Intent(this, PhotoEditorActivity::class.java).apply {
+                        data = typed[0].first
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                )
                 }
             }
-        } else if ((Intent.ACTION_VIEW == action || Intent.ACTION_EDIT == action) && type != null) {
-            if (type.startsWith("video/") || type.startsWith("image/")) {
-                intent.data?.let { uri ->
-                    Log.d("SharedVideo", "Received VIEW/EDIT intent with media URI: $uri")
-                    navigateToEditingScreen(uri)
+            com.tharunbirla.librecuts.utils.ShareRouting.Destination.STUDIO -> {
+                val shared = typed.take(routing.MAX_SHARED)
+                    .map { it.first }
+                if (typed.size > shared.size || truncatedScan) {
+                    showToast(
+                        "فُتحت أول ${shared.size} عناصر فقط"
+                    )
                 }
+                navigateToEditingScreen(shared)
             }
         }
-    }
-
-    private fun showOnboardingDialog(prefs: android.content.SharedPreferences) {
-        val dialog = android.app.Dialog(this)
-        val view = layoutInflater.inflate(R.layout.dialog_welcome_onboarding, null)
-        dialog.setContentView(view)
-        dialog.setCancelable(false)
-
-        dialog.window?.let { window ->
-            // Make dialog window background transparent so our custom layout's background card and shape render perfectly
-            window.setBackgroundDrawableResource(android.R.color.transparent)
-            
-            // Set size parameters
-            val lp = window.attributes
-            lp.width = android.view.ViewGroup.LayoutParams.MATCH_PARENT
-            lp.height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-            window.attributes = lp
-        }
-
-        // Set version dynamically
-        val tvVersion = view.findViewById<TextView>(R.id.tvOnboardingVersion)
-        try {
-            val pInfo = packageManager.getPackageInfo(packageName, 0)
-            tvVersion.text = "Version ${pInfo.versionName}"
-        } catch (e: Exception) {
-            tvVersion.text = "Version 1.0-beta4"
-        }
-
-        view.findViewById<View>(R.id.layoutStarGithub)?.setBounceClickListener {
-            openUrl("https://github.com/tharunbirla/LibreCuts")
-        }
-
-        view.findViewById<View>(R.id.layoutSponsorGithub)?.setBounceClickListener {
-            openUrl("https://github.com/sponsors/tharunbirla")
-        }
-
-        view.findViewById<View>(R.id.layoutDiscord)?.setBounceClickListener {
-            openUrl("https://discord.gg/gwr3nE7YW")
-        }
-
-        view.findViewById<View>(R.id.layoutTroubleshooting)?.setBounceClickListener {
-            openUrl("https://github.com/tharunbirla/LibreCuts/wiki/Error-Codes-&-Troubleshooting")
-        }
-
-        view.findViewById<View>(R.id.btnOnboardingGetStarted)?.setBounceClickListener {
-            prefs.edit().putBoolean("first_launch_v1", false).apply()
-            dialog.dismiss()
-        }
-
-        dialog.show()
     }
 
     private fun showToast(message: String) {
@@ -642,8 +940,4 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 
-    private fun checkForUpdates() {
-        showToast("Checking for updates in browser...")
-        openUrl("https://github.com/tharunbirla/LibreCuts/releases/latest")
-    }
 }
