@@ -11,7 +11,8 @@ aboutLibraries {
 
 android {
     namespace 'com.tharunbirla.librecuts'
-    compileSdk 34
+    compileSdk 35
+    buildToolsVersion '35.0.0'
 
     androidResources {
         generateLocaleConfig = true
@@ -22,11 +23,11 @@ android {
     }
 
     defaultConfig {
-        applicationId "com.tharunbirla.librecuts"
+        applicationId "com.mohmad.laqta"
         minSdk 26
-        targetSdk 34
-        versionCode project.hasProperty('versionCode') ? project.property('versionCode').toInteger() : 10
-        versionName "1.0-beta7"
+        targetSdk 35
+        versionCode 137
+        versionName "7.2.1"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -40,8 +41,41 @@ android {
         }
     }
 
+
+    // التوقيع الدائم (7.1): المفتاح وكلمات سره خارج المصدر
+    // المنشور — المفتاح في app/signing (مستثنى من الحزم)
+    // وكلمات السر في local.properties أو متغيرات بيئة.
+    // بلا مفتاح (نسخة GitHub) يُبنى debug بالتوقيع الافتراضي
+    // بدل انهيار الإعداد عند قراءة ملف غائب.
+    def localProps = new Properties()
+    def localPropsFile = rootProject.file('local.properties')
+    if (localPropsFile.exists()) {
+        localPropsFile.withInputStream { localProps.load(it) }
+    }
+    def signingB64 = file('signing/laqta.jks.b64')
+    def hasLaqtaSigning = signingB64.exists()
+    signingConfigs {
+        if (hasLaqtaSigning) {
+            laqta {
+                def b64 = signingB64.text.replaceAll('\\s','')
+                def ks = new File(layout.buildDirectory.get().asFile, 'laqta.jks')
+                ks.parentFile.mkdirs()
+                ks.bytes = b64.decodeBase64()
+                storeFile ks
+                storePassword System.getenv('LAQTA_STORE_PASSWORD') ?:
+                    localProps.getProperty('laqta.store.password')
+                keyAlias 'laqta'
+                keyPassword System.getenv('LAQTA_KEY_PASSWORD') ?:
+                    localProps.getProperty('laqta.key.password')
+            }
+        }
+    }
     buildTypes {
+        debug {
+            if (hasLaqtaSigning) signingConfig signingConfigs.laqta
+        }
         release {
+            if (hasLaqtaSigning) signingConfig signingConfigs.laqta
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
@@ -54,7 +88,7 @@ android {
         jvmTarget = '17'
     }
     buildFeatures {
-        viewBinding true
+        viewBinding false
     }
 
     packaging {
@@ -85,11 +119,11 @@ android {
 }
 
 dependencies {
-    implementation 'com.google.android.exoplayer:exoplayer-core:2.19.1'
-    implementation 'com.google.android.exoplayer:exoplayer-ui:2.19.1'
+    implementation 'androidx.media3:media3-exoplayer:1.5.1'
+    implementation 'androidx.media3:media3-ui:1.5.1'
+    implementation 'androidx.media3:media3-effect:1.5.1'
     implementation("com.antonkarpenko:ffmpeg-kit-full-gpl:2.1.0")
     implementation 'com.google.android.material:material:1.9.0'
-    implementation 'com.airbnb.android:lottie:3.4.0'
     implementation "com.mikepenz:aboutlibraries-core:11.2.3"
     implementation "com.mikepenz:aboutlibraries:11.2.3"
     implementation libs.androidx.core.ktx
@@ -102,4 +136,10 @@ dependencies {
     androidTestImplementation libs.androidx.junit
     androidTestImplementation libs.androidx.espresso.core
     implementation 'com.google.code.gson:gson:2.10.1'
+    implementation 'com.airbnb.android:lottie:6.6.7'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.fork = true
+    options.forkOptions.memoryMaximumSize = '512m'
 }

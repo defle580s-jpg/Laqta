@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="str_loop">लूप</string>
-    <string name="app_name">LibreCuts</string>
+    <string name="app_name">لقطة</string>
     <string name="trim">ट्रिम</string>
     <string name="split">स्प्लिट</string>
     <string name="export">निर्यात करें</string>
@@ -18,7 +18,7 @@
     <string name="str_low_quality_fastest">निम्न गुणवत्ता (सबसे तेज़)</string>
     <string name="str_smallest_file_size_fastest_exp">सबसे छोटा फ़ाइल आकार, सबसे तेज़ निर्यात</string>
     <string name="str_export_location">निर्यात स्थान</string>
-    <string name="str_downloads_librecuts">Downloads/LibreCuts</string>
+    <string name="str_downloads_librecuts">Downloads/Laqta</string>
     <string name="str_preview">पूर्वावलोकन</string>
     <string name="str_0_00_0_00">0:00 / 0:00</string>
     <string name="str_timeline_empty">टाइमलाइन खाली है</string>
@@ -82,7 +82,7 @@
     <string name="str_settings">सेटिंग्स</string>
     <string name="str_general">सामान्य</string>
     <string name="str_export_folder">निर्यात फ़ोल्डर</string>
-    <string name="str_default_movies_librecuts">डिफ़ॉल्ट (Movies/LibreCuts)</string>
+    <string name="str_default_movies_librecuts">डिफ़ॉल्ट (Movies/Laqta)</string>
     <string name="str_check_for_updates">अपडेट की जाँच करें</string>
     <string name="str_manually_check_for_the_latest">नवीनतम संस्करण के लिए मैन्युअल रूप से जाँच करें</string>
     <string name="str_v1_0_beta4">v1.0-beta5</string>
@@ -151,8 +151,8 @@
     <string name="str_video_export_folder">वीडियो निर्यात फ़ोल्डर</string>
     <string name="str_audio_export_folder">ऑडियो निर्यात फ़ोल्डर</string>
     <string name="str_snapshot_export_folder">स्नैपशॉट निर्यात फ़ोल्डर</string>
-    <string name="str_default_music_librecuts">डिफ़ॉल्ट (Music/LibreCuts)</string>
-    <string name="str_default_pictures_librecuts">डिफ़ॉल्ट (Pictures/LibreCuts)</string>
+    <string name="str_default_music_librecuts">डिफ़ॉल्ट (Music/Laqta)</string>
+    <string name="str_default_pictures_librecuts">डिफ़ॉल्ट (Pictures/Laqta)</string>
     <string name="str_app_language">ऐप की भाषा</string>
     <string name="str_system_default">सिस्टम डिफ़ॉल्ट</string>
     <string name="str_opacity">अपारदर्शिता (Opacity)</string>

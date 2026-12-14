@@ -22,7 +22,7 @@
             android:background="?attr/selectableItemBackgroundBorderless"
             android:src="@drawable/ic_back_24"
             app:tint="@color/textColor"
-            android:contentDescription="Back" />
+            android:contentDescription="@string/tr_0557fa923d" />
 
         <Space
             android:layout_width="0dp"
@@ -36,7 +36,7 @@
             android:background="?attr/selectableItemBackgroundBorderless"
             android:src="@drawable/ic_share_24"
             app:tint="@color/textColor"
-            android:contentDescription="Share Error Log" />
+            android:contentDescription="@string/tr_a5b86a0e08" />
     </LinearLayout>
 
     <ScrollView
@@ -57,7 +57,7 @@
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="Oops! We hit a snag."
+                android:text="@string/tr_ef8d2a76e7"
                 android:textSize="28sp"
                 android:textStyle="bold"
                 android:textColor="@color/textColor"
@@ -67,7 +67,7 @@
                 android:id="@+id/tvErrorCode"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="Error Code: LC-500"
+                android:text="@string/tr_5a30913bbb"
                 android:textSize="16sp"
                 android:textColor="@color/colorPrimary"
                 android:fontFamily="monospace"
@@ -78,7 +78,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="What happened:"
+                android:text="@string/tr_01bfbe8078"
                 android:textColor="@color/iconSecondary"
                 android:textSize="14sp"
                 android:textStyle="bold"
@@ -99,7 +99,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:padding="16dp"
-                    android:text="The application encountered an unexpected issue while processing your request."
+                    android:text="@string/tr_af093e64ce"
                     android:textColor="@color/textColor"
                     android:textSize="15sp" />
             </com.google.android.material.card.MaterialCardView>
@@ -108,7 +108,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Device Info:"
+                android:text="@string/tr_00504dd5f4"
                 android:textColor="@color/iconSecondary"
                 android:textSize="14sp"
                 android:textStyle="bold"
@@ -134,7 +134,7 @@
                         android:id="@+id/tvAppVersion"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:text="App Version: 1.0-beta"
+                        android:text="@string/tr_af75542f3b"
                         android:textColor="@color/textColor"
                         android:textSize="14sp"
                         android:layout_marginBottom="4dp" />
@@ -143,7 +143,7 @@
                         android:id="@+id/tvDeviceModel"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:text="Device: Google Pixel 6"
+                        android:text="@string/tr_4ad4f31aa5"
                         android:textColor="@color/textColor"
                         android:textSize="14sp"
                         android:layout_marginBottom="4dp" />
@@ -152,7 +152,7 @@
                         android:id="@+id/tvAndroidVersion"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:text="Android Version: 14"
+                        android:text="@string/tr_95f0a4e8b5"
                         android:textColor="@color/textColor"
                         android:textSize="14sp" />
                 </LinearLayout>
@@ -162,7 +162,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Details:"
+                android:text="@string/tr_2babe53026"
                 android:textColor="@color/iconSecondary"
                 android:textSize="14sp"
                 android:textStyle="bold"
@@ -188,7 +188,7 @@
                         android:id="@+id/tvErrorLog"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:text="Stack trace..."
+                        android:text="@string/tr_e9a4a3e9fd"
                         android:textColor="@color/iconSecondary"
                         android:fontFamily="monospace"
                         android:textSize="12sp"
@@ -200,7 +200,7 @@
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="Please check if this issue already exists before opening a new one on GitHub."
+                android:text="@string/tr_4b01df9825"
                 android:textColor="@color/iconSecondary"
                 android:textSize="13sp"
                 android:gravity="center"
@@ -210,7 +210,7 @@
                 android:id="@+id/btnCopyError"
                 android:layout_width="match_parent"
                 android:layout_height="56dp"
-                android:text="Copy Error Message"
+                android:text="@string/tr_3123e49c0d"
                 app:icon="@drawable/ic_copy_24"
                 app:iconGravity="textStart"
                 app:backgroundTint="@color/surfaceContainerHigh"
@@ -218,24 +218,13 @@
                 app:cornerRadius="12dp"
                 android:layout_marginBottom="8dp" />
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnReportGithub"
-                android:layout_width="match_parent"
-                android:layout_height="56dp"
-                android:text="Report on GitHub"
-                app:icon="@drawable/ic_github_24"
-                app:iconGravity="textStart"
-                app:backgroundTint="@color/colorPrimary"
-                android:textColor="@color/colorOnPrimary"
-                app:cornerRadius="12dp"
-                android:layout_marginBottom="8dp" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnRestartApp"
                 style="@style/Widget.MaterialComponents.Button.TextButton"
                 android:layout_width="match_parent"
                 android:layout_height="56dp"
-                android:text="Restart App"
+                android:text="@string/tr_fbb2415a13"
                 android:textColor="@color/textColor"
                 app:cornerRadius="12dp" />
 

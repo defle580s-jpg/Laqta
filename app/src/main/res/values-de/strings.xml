@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">LibreCuts</string>
+    <string name="app_name">لقطة</string>
     <string name="str_loop">Schleife</string>
     <string name="trim">Kürzen</string>
     <string name="split">Teilen</string>
@@ -21,7 +21,7 @@
     <string name="str_medium_quality_default">Mittlere Qualität (Standard)</string>
     <string name="str_balanced_quality_and_file_size">Ausgewogene Qualität und Dateigröße</string>
     <string name="str_best_visual_quality_larger_fil">Beste Bildqualität, größere Datei</string>
-    <string name="str_downloads_librecuts">Downloads/LibreCuts</string>
+    <string name="str_downloads_librecuts">Downloads/Laqta</string>
     <string name="str_timeline_empty">Zeitleiste leer</string>
     <string name="str_high_quality_1080p_original">Hohe Qualität (1080p/Original)</string>
     <string name="str_smallest_file_size_fastest_exp">Kleinste Datei, schnellster Export</string>
@@ -114,7 +114,7 @@
     <string name="str_9_16">9:16</string>
     <string name="str_1_1">1:1</string>
     <string name="str_voice_over">Sprachaufnahme</string>
-    <string name="str_default_movies_librecuts">Standard (Movies/LibreCuts)</string>
+    <string name="str_default_movies_librecuts">Standard (Movies/Laqta)</string>
     <string name="toast_microphone_permission_required">Mikrofon-Berechtigung für Sprachaufnahme benötigt</string>
     <string name="toast_snapping_enabled">Einrasten ein</string>
     <string name="toast_snapping_disabled">Einrasten aus</string>
@@ -151,8 +151,8 @@
     <string name="str_video_export_folder">Video Exportverzeichnis</string>
     <string name="str_audio_export_folder">Audio Exportordner</string>
     <string name="str_snapshot_export_folder">Schnappschuss Exportordner</string>
-    <string name="str_default_music_librecuts">Standard (Music/LibreCuts)</string>
-    <string name="str_default_pictures_librecuts">Standard (Pictures/LibreCuts)</string>
+    <string name="str_default_music_librecuts">Standard (Music/Laqta)</string>
+    <string name="str_default_pictures_librecuts">Standard (Pictures/Laqta)</string>
     <string name="str_app_language">App Sprache</string>
     <string name="str_system_default">Systemstandard</string>
     <string name="str_opacity">Deckkraft</string>
