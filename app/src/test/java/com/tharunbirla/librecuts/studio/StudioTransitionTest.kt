@@ -433,8 +433,14 @@ class StudioTransitionTest {
                 pose.shadeTeal +
                 pose.shadeCrimson
         }
-        val sigs = TransitionMath.TYPES.map { sig(it.id) }
+        // أنواع xfade معاينتها تقريبية معلنة وقد تشابه وضعاً
+        // قديماً؛ تميّزها الحقيقي اسم xfade في التصدير
+        val sigs = TransitionMath.TYPES
+            .filter { !it.id.startsWith("xf_") }
+            .map { sig(it.id) }
         assertEquals(sigs.size, sigs.distinct().size)
+        assertEquals(
+            10, TransitionMath.XFADE_NAMES.values.distinct().size)
         // نهاية كل انتقال: الواردة كاملة في مكانها بلا حجاب
         for (type in TransitionMath.TYPES) {
             val end = TransitionMath.poseAt(type.id, 1.0)
