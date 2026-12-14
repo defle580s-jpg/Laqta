@@ -1107,11 +1107,22 @@ object TransitionMath {
             "xf_slideright" -> Pose(LayerPose(), LayerPose(txFrac = -q))
             "xf_smoothleft" -> Pose(
                 LayerPose(), LayerPose(alpha = a, txFrac = 0.35f * q))
-            "xf_circleopen", "xf_radial" -> Pose(
+            "xf_circleopen" -> Pose(
                 LayerPose(), LayerPose(circleFrac = p))
-            "xf_pixelize", "xf_hblur" -> Pose(
+            "xf_radial" -> Pose(
+                LayerPose(),
+                LayerPose(circleFrac = p, rotationDeg = 12f * q))
+            "xf_pixelize" -> Pose(
                 LayerPose(blurFrac = a),
                 LayerPose(alpha = a, blurFrac = aq))
+            "xf_hblur" -> Pose(
+                LayerPose(blurFrac = a, scaleX = 1f + 0.06f * a),
+                LayerPose(
+                    alpha = a, blurFrac = aq,
+                    scaleX = 1f + 0.06f * q))
+            "xf_dissolve" -> Pose(
+                LayerPose(),
+                LayerPose(alpha = a, blurFrac = 0.35f * q))
             "xf_diagtl" -> Pose(
                 LayerPose(),
                 LayerPose(alpha = a, txFrac = 0.25f * q, tyFrac = 0.25f * q))

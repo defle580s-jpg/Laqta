@@ -40,7 +40,7 @@ class StudioTransition47Test {
             mapOf(
                 "أساسية" to 17, "انزلاق ودفع" to 26,
                 "تكبير ودوران" to 26, "أشكال ومسح" to 27,
-                "حركة" to 22
+                "حركة" to 22, "انتقالات xfade" to 10
             ), counts
         )
         val searches = mapOf(
