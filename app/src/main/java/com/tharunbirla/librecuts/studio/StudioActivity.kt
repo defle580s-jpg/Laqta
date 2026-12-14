@@ -64,6 +64,10 @@ class StudioActivity :
         const val EXTRA_OPEN_DRAFTS = "OPEN_DRAFTS"
         const val EXTRA_OPEN_TEMPLATES = "OPEN_TEMPLATES"
         private const val REQ_RECORD = 914
+        // تصدير نجا من تدوير الشاشة ما زال يعمل: حارس على مستوى
+        // العملية يمنع تصديراً ثانياً متزامناً من النشاط الجديد
+        // (بلا إعادة ربط واجهة — حدّ معلن في حوار التقدم)
+        @Volatile private var exportRunning = false
     }
 
     private lateinit var project: StudioProject
@@ -3597,10 +3601,16 @@ class StudioActivity :
         ) return
         val snapshotJson = DraftStore.toJson(project)
         val snapshotId = project.id
+        // مراجعة تُحجز مع اللقطة: حفظ قديم في الطابور لا يكتب
+        // فوق أحدث منه ولا يُحيي مسودة حُذفت بعده
+        val snapshotRevision = DraftStore.claimRevision(snapshotId)
         // نطاق مستقل لا lifecycleScope: إغلاق النشاط كان يلغي حفظاً
         // أخيراً في الطابور (onPause ثم onDestroy وإغلاق الموزّع)
         kotlinx.coroutines.CoroutineScope(saveDispatcher).launch {
-            DraftStore.saveJson(this@StudioActivity, snapshotId, snapshotJson)
+            DraftStore.saveJson(
+                this@StudioActivity, snapshotId, snapshotJson,
+                snapshotRevision
+            )
         }
     }
 
@@ -3632,12 +3642,25 @@ class StudioActivity :
             toast("أضف فيديو أو صورة أولاً")
             return
         }
+        // عند السقف normalize يُسقط الجديد (الأخير زمنياً) فيفتح
+        // المحرر على عنصر منفصل لا يُحفظ: ارفض قبل الإضافة
+        if (project.textItems.size >= StudioProject.MAX_TEXT_ITEMS) {
+            toast(
+                "بلغت حد النصوص (${StudioProject.MAX_TEXT_ITEMS}) — " +
+                    "احذف كتلة نص أولاً"
+            )
+            return
+        }
         engine.pause()
         beginEdit()
         val item = TextOps.newText(engine.positionMs, project.durationMs)
         project.textItems.add(item)
         changed(structural = true)
         endEdit()
+        if (project.textById(item.id) == null) {
+            toast("تعذّرت إضافة النص — بلغت حد النصوص")
+            return
+        }
         select("text", item.id)
         showTextPanel(item, focusEditor = true)
         toast("أُضيف نص عند رأس التشغيل — اكتبه وحرّكه على المعاينة")
@@ -4806,8 +4829,9 @@ class StudioActivity :
         p.updatedAt = System.currentTimeMillis()
         val json = DraftStore.toJson(p)
         val id = p.id
+        val revision = DraftStore.claimRevision(id)
         kotlinx.coroutines.CoroutineScope(saveDispatcher).launch {
-            DraftStore.saveJson(this@StudioActivity, id, json)
+            DraftStore.saveJson(this@StudioActivity, id, json, revision)
         }
     }
 
@@ -4836,21 +4860,34 @@ class StudioActivity :
         saveRunnable?.let { handler.removeCallbacks(it) }
         val snapshotJson = DraftStore.toJson(project)
         val snapshotId = project.id
+        val snapshotRevision = DraftStore.claimRevision(snapshotId)
         val snapshotEmpty = project.clips.isEmpty() &&
             project.audioClips.isEmpty() && project.textItems.isEmpty() &&
             project.overlayItems.isEmpty() &&
             project.subtitleCues.isEmpty()
         lifecycleScope.launch(Dispatchers.IO) {
-            if (!snapshotEmpty ||
+            val saved = if (!snapshotEmpty ||
                 DraftStore.exists(this@StudioActivity, snapshotId)
             ) {
                 DraftStore.saveJson(
-                    this@StudioActivity, snapshotId, snapshotJson
+                    this@StudioActivity, snapshotId, snapshotJson,
+                    snapshotRevision
                 )
+            } else {
+                true
             }
             val drafts = DraftStore.list(this@StudioActivity)
             withContext(Dispatchers.Main) {
                 dialogOpen = false
+                // فشل الحفظ لا يُخفى: القائمة قد لا تحمل أحدث
+                // تعديل، والتبديل منها قد يفقده — حذّر قبل العرض
+                if (!saved) {
+                    toast(
+                        "تعذّر حفظ أحدث تعديل قبل فتح المسودات — " +
+                            "القائمة قد تعرض نسخة أقدم، فلا تبدّل " +
+                            "المسودة قبل إعادة المحاولة"
+                    )
+                }
                 showDraftsList(drafts)
             }
         }
@@ -5066,10 +5103,12 @@ class StudioActivity :
         } else {
             null
         }
+        val currentRevision = DraftStore.claimRevision(draft.id)
         lifecycleScope.launch(Dispatchers.IO) {
             if (currentJson != null) {
                 DraftStore.saveJson(
-                    this@StudioActivity, draft.id, currentJson
+                    this@StudioActivity, draft.id, currentJson,
+                    currentRevision
                 )
             }
             val copy = DraftStore.duplicate(this@StudioActivity, draft.id)
@@ -5396,7 +5435,7 @@ class StudioActivity :
             toast("أضف فيديو أو صورة أولاً")
             return
         }
-        if (activeExporter != null) {
+        if (activeExporter != null || exportRunning) {
             toast("جارٍ تصدير أو إلغاؤه — انتظر لحظة")
             return
         }
@@ -5461,7 +5500,7 @@ class StudioActivity :
     private fun runExport(settings: ExportSettings) {
         // إلغاء الحوار يغلقه فوراً بينما الإلغاء يعمل خلفياً:
         // تصدير ثانٍ متزامن كان يتصادم ملفاته ومرجعه مع الأول
-        if (activeExporter != null) {
+        if (activeExporter != null || exportRunning) {
             toast("جارٍ تصدير أو إلغاؤه — انتظر لحظة")
             return
         }
@@ -5472,8 +5511,9 @@ class StudioActivity :
             )
         }
         saveDraftNow()
-        val exporter = ExportEngine(this)
+        val exporter = ExportEngine(applicationContext)
         activeExporter = exporter
+        exportRunning = true
         val progressBar = ProgressBar(
             this, null, android.R.attr.progressBarStyleHorizontal
         ).apply {
@@ -5492,7 +5532,10 @@ class StudioActivity :
             addView(
                 StudioUi.tv(
                     this@StudioActivity,
-                    "الحجم التقديري نحو ${ExportMath.formatBytes(estimate)}. " +
+                    "ابقَ في الاستديو حتى ينتهي: إغلاقه يلغي " +
+                        "التصدير، والتدوير يكمله ويحفظه في المعرض " +
+                        "دون حوار نتيجة. " +
+                        "الحجم التقديري نحو ${ExportMath.formatBytes(estimate)}. " +
                         "كل أدوات الاستديو تخرج كما في المعاينة: مقاطع " +
                         "بقصها وسرعتها وفلاترها وانتقالاتها، تراكب ونص " +
                         "بحركتهما، وصوت مخلوط 44.1kHz ستيريو.",
@@ -5514,7 +5557,8 @@ class StudioActivity :
             ?: project
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val result = exporter.export(snapshot, settings) { pct, eta ->
+                val result = try {
+                    exporter.export(snapshot, settings) { pct, eta ->
                     handler.post {
                         if (pct < 0) {
                             progressBar.isIndeterminate = true
@@ -5530,9 +5574,15 @@ class StudioActivity :
                             }
                         }
                     }
+                    }
+                } finally {
+                    // يُمسح هنا لا على الرئيسي: تدمير النشاط يلغي
+                    // withContext فيبقى الحارس عالقاً للأبد
+                    exportRunning = false
                 }
                 withContext(Dispatchers.Main) {
                     if (activeExporter === exporter) activeExporter = null
+                    exportRunning = false
                     dialog.dismiss()
                     if (!isFinishing && !isDestroyed) {
                         showExportDone(result, settings)
@@ -5541,6 +5591,7 @@ class StudioActivity :
             } catch (e: ExportEngine.ExportCancelled) {
                 withContext(Dispatchers.Main) {
                     if (activeExporter === exporter) activeExporter = null
+                    exportRunning = false
                     dialog.dismiss()
                     if (!isFinishing && !isDestroyed) {
                         toast("أُلغي التصدير — لم يبقَ ملف ناقص")
@@ -5549,6 +5600,7 @@ class StudioActivity :
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     if (activeExporter === exporter) activeExporter = null
+                    exportRunning = false
                     dialog.dismiss()
                     if (isFinishing || isDestroyed) return@withContext
                     AlertDialog.Builder(this@StudioActivity)
@@ -5819,8 +5871,11 @@ class StudioActivity :
         if (::voiceRecordPanel.isInitialized) {
             voiceRecordPanel.releaseSilently()
         }
-        // تصدير جارٍ: ألغه بدل تركه يعمل ثم يعرض حواراً على نشاط ميت
-        activeExporter?.cancel()
+        // تصدير جارٍ: التدمير المؤقت (تدوير/تغيير إعدادات) لا
+        // يلغيه — يعمل لنهايته ويُحفظ في المعرض، لكن بلا إعادة
+        // ربط للواجهة الجديدة فلا حوار نتيجة بعد التدوير.
+        // الإغلاق الحقيقي يلغيه بدل تركه يعمل على نشاط ميت
+        if (!isChangingConfigurations) activeExporter?.cancel()
         activeExporter = null
         // حفظ مؤجل/حلقة إطارات بعد الإغلاق: الأول كان يطلق
         // على موزّع مغلق، والثانية تدور على نشاط ميت

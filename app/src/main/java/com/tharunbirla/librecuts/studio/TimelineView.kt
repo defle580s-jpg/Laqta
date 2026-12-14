@@ -318,6 +318,16 @@ class TimelineView @JvmOverloads constructor(
         project?.durationMs ?: Long.MAX_VALUE
     )
 
+    /**
+     * زمن هدف قصّ بلا سقف نهاية المشروع الحالية: قصّ آخر مقطع/
+     * صوت لليمين يجب أن يطيله نحو حدّ مصدره، و[msFor] كان
+     * يقصّ الهدف على النهاية الحالية فلا يطول أبداً. عملية
+     * القصّ نفسها تفرض حدّ المصدر/المدة. البحث يبقى بـ[msFor].
+     */
+    private fun msForTrim(x: Float): Long = StudioNav.timeForX(
+        x, dp(12f), scrollPx, pxPerMs, Long.MAX_VALUE
+    )
+
     private fun ensurePlayheadVisible() {
         // الخط الزمني يمرّ تحت رأس ثابت بالمنتصف أثناء
         // التشغيل والإيقاف والبحث، لا رأس يزحف على شريط ثابت
@@ -354,6 +364,11 @@ class TimelineView @JvmOverloads constructor(
     private var cacheWaves: Any? = null
     private var cacheAudioWaves: Any? = null
     private var renderingCache = false
+
+    private companion object {
+        /** سقف طبقة الرسم المخزنة (ARGB_8888 بعرض ثلاثي). */
+        const val MAX_CACHE_BYTES = 32L * 1024L * 1024L
+    }
     private val drawW: Int get() = if (renderingCache) width * 3 else width
     private fun hintRightX(): Float =
         if (renderingCache) width * 2 - dp(14f) else width - dp(14f)
@@ -376,6 +391,16 @@ class TimelineView @JvmOverloads constructor(
     }
 
     private fun drawCached(canvas: Canvas, p: StudioProject) {
+        // ميزانية بايت آمنة للطبقة المخزنة: مئة كتلة نص متداخلة
+        // ترفع الارتفاع المقاس آلاف الـdp، وتخصيص بعرض ثلاثي
+        // لذلك الارتفاع يتجاوز 160MiB فيفشل/ينهار الرسم. فوق
+        // الميزانية نرسم مباشرة (المضيف يقصّ على المرئي).
+        val cacheBytes = width.toLong() * 3L * height.toLong() * 4L
+        if (cacheBytes > MAX_CACHE_BYTES) {
+            cacheBitmap?.recycle(); cacheBitmap = null
+            drawContent(canvas, p)
+            return
+        }
         val margin = width * 0.85f
         val valid = cacheBitmap != null &&
             cacheVersion == contentVersion &&
@@ -394,10 +419,16 @@ class TimelineView @JvmOverloads constructor(
             if (bmp == null || bmp.width != width * 3 ||
                 bmp.height != height
             ) {
-                bmp?.recycle()
-                bmp = Bitmap.createBitmap(
-                    width * 3, height, Bitmap.Config.ARGB_8888
-                )
+                bmp?.recycle(); cacheBitmap = null
+                bmp = try {
+                    Bitmap.createBitmap(
+                        width * 3, height, Bitmap.Config.ARGB_8888
+                    )
+                } catch (e: OutOfMemoryError) {
+                    // ذاكرة ضيقة رغم الميزانية: رسم مباشر بدل كراش
+                    drawContent(canvas, p)
+                    return
+                }
                 cacheBitmap = bmp
             }
             cacheScrollPx = scrollPx
@@ -1247,6 +1278,10 @@ class TimelineView @JvmOverloads constructor(
     private var downX = 0f
     private var downY = 0f
     private var lastX = 0f
+    // بداية تنقّل الشريط: الهدف الخام من الإزاحة التراكمية
+    // منذ اللمس، لا من خطوات مقنّطة يعيد التمركز محوها
+    private var scrubStartX = 0f
+    private var scrubStartMs = 0L
     private var dragClipId: String? = null
     private var dragKeyframeIndex = -1
     private var dragStartOffsetMs = 0L
@@ -1374,6 +1409,7 @@ class TimelineView @JvmOverloads constructor(
             MotionEvent.ACTION_DOWN -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
                 downX = event.x; downY = event.y; lastX = event.x
+                scrubStartX = event.x; scrubStartMs = playheadMs
                 moved = false; dragging = true
                 dragMode = hitTest(event.x, event.y, p)
                 // لا بحث فوري عند اللمس: السحب يمرّر الشريط
@@ -1404,8 +1440,15 @@ class TimelineView @JvmOverloads constructor(
                         // سحب الشريط نفسه: المحتوى يتبع الإصبع
                         // والزمن تحت الرأس الثابت بالمنتصف هو
                         // موضع التشغيل الجديد
-                        scrollPx -= (event.x - lastX)
-                        val target = snapScrub(msFor(centerX()))
+                        // هدف خام تراكمي منذ اللمس: خطوات أصغر من
+                        // نصف قطر المغنطة كانت تقنّط عودةً للحدّ
+                        // وإعادة التمركز تمحوها فيعلق السحب البطيء.
+                        // المغنطة للمعروض فقط، والخام لا يُستبدل.
+                        val raw = StudioNav.contentDragTargetMs(
+                            scrubStartMs, event.x - scrubStartX,
+                            pxPerMs, p.durationMs
+                        )
+                        val target = snapScrub(raw)
                         listener?.onSeek(target)
                         playheadMs = target
                         centerOnPlayhead()
@@ -1429,7 +1472,7 @@ class TimelineView @JvmOverloads constructor(
                     DragMode.TRIM_RIGHT -> {
                         val id = dragClipId ?: return true
                         val clip = p.audioById(id) ?: return true
-                        listener?.onAudioTrim(id, clip.startMs, snap(msFor(event.x), excludeId = id))
+                        listener?.onAudioTrim(id, clip.startMs, snap(msForTrim(event.x), excludeId = id))
                     }
                     DragMode.KEYFRAME -> {
                         val id = dragClipId ?: return true
@@ -1542,7 +1585,7 @@ class TimelineView @JvmOverloads constructor(
                     }
                     DragMode.TRIM_CLIP_RIGHT -> {
                         val id = dragClipId ?: return true
-                        val target = snap(msFor(event.x), excludeId = id)
+                        val target = snap(msForTrim(event.x), excludeId = id)
                         listener?.onClipTrim(
                             id, false, target - dragClipStartMs
                         )

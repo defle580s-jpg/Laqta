@@ -296,7 +296,9 @@ class StudioClipTest {
             ).toMutableList()
         }
         val segments = ClipMath.audioSegments(clip)
-        assertEquals(4, segments.size)
+        // قطع المنحدر تُقسّم حتى ينحصر انحراف الصوت عن الصورة
+        // داخلها، فهي أكثر من قطع النقاط الأربع الأصلية
+        assertTrue(segments.size > 4)
         val totalAudioMs = segments.sumOf { (from, to, avg) -> (to - from) / avg }
         assertEquals(clip.durationMs.toDouble(), totalAudioMs, 2.0)
     }
@@ -347,7 +349,9 @@ class StudioClipTest {
         val args = ExportCommand.build(p, listOf("a.mp4"), emptyList(), "out.mp4")
         val joined = args.joinToString(" ")
         assertTrue(joined.contains("log(1+"))
-        assertTrue(joined.contains("asplit=2"))
+        // قطع atempo مقسّمة داخل المنحدر لانحراف ≤40ms لا قطعة
+        // بمتوسط واحد لكل نصف منحنى
+        assertTrue(joined.contains("asplit=10"))
         assertTrue(joined.contains("atempo="))
     }
 

@@ -312,4 +312,9 @@
     <string name="str_folder_unavailable">⚠ %1$s — لم يعد متاحاً، اختره مجدداً أو أعد الافتراضي</string>
     <string name="str_drafts_one">مسودة محفوظة واحدة — أكمل من حيث توقفت</string>
     <string name="str_drafts_many">%1$d مسودة محفوظة — أكمل من حيث توقفت</string>
+    <string name="error_code_value">رمز الخطأ: %1$s</string>
+    <string name="error_app_version_value">إصدار التطبيق: %1$s</string>
+    <string name="error_device_value">الجهاز: %1$s %2$s</string>
+    <string name="error_android_version_value">إصدار أندرويد: %1$s (API %2$d)</string>
+    <string name="error_no_log">لا سجل متاح</string>
 </resources>

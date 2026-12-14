@@ -111,7 +111,7 @@ class MainActivity : AppCompatActivity() {
                                 uri.toString()
                             )
                     ) return@registerForActivityResult
-                    releaseFolderGrant(prefs.getString("export_directory_uri", null), uri)
+                    releaseFolderGrant(prefs.getString("export_directory_uri", null), uri, "export_directory_uri")
                     prefs.edit().putString("export_directory_uri", uri.toString()).apply()
                     tvExportFolder?.let { updateExportFolderUI("export_directory_uri", uri, it, R.string.str_default_movies_librecuts) }
                 } catch (e: Exception) {
@@ -137,7 +137,7 @@ class MainActivity : AppCompatActivity() {
                                 uri.toString()
                             )
                     ) return@registerForActivityResult
-                    releaseFolderGrant(prefs.getString("export_audio_directory_uri", null), uri)
+                    releaseFolderGrant(prefs.getString("export_audio_directory_uri", null), uri, "export_audio_directory_uri")
                     prefs.edit().putString("export_audio_directory_uri", uri.toString()).apply()
                     tvAudioFolder?.let { updateExportFolderUI("export_audio_directory_uri", uri, it, R.string.str_default_music_librecuts) }
                 } catch (e: Exception) {
@@ -163,7 +163,7 @@ class MainActivity : AppCompatActivity() {
                                 uri.toString()
                             )
                     ) return@registerForActivityResult
-                    releaseFolderGrant(prefs.getString("export_snapshot_directory_uri", null), uri)
+                    releaseFolderGrant(prefs.getString("export_snapshot_directory_uri", null), uri, "export_snapshot_directory_uri")
                     prefs.edit().putString("export_snapshot_directory_uri", uri.toString()).apply()
                     tvSnapshotFolder?.let { updateExportFolderUI("export_snapshot_directory_uri", uri, it, R.string.str_default_pictures_librecuts) }
                 } catch (e: Exception) {
@@ -176,12 +176,19 @@ class MainActivity : AppCompatActivity() {
     /**
      * تحرير إذن SAF الدائم لمجلد لم يعد مستعملاً (5.0): تغيير
      * المجلد أو إعادته للافتراضي كان يترك الإذن القديم محجوزاً
-     * للأبد، والأذونات الدائمة محدودة العدد عند النظام.
+     * للأبد، والأذونات الدائمة محدودة العدد عند النظام. لكن
+     * إن كانت وجهة أخرى (فيديو/صوت/لقطات) تشير لنفس المجلد
+     * يبقى المنح، وإلا انكسر تصديرها بصمت.
      */
-    private fun releaseFolderGrant(oldRaw: String?, keep: Uri? = null) {
+    private fun releaseFolderGrant(
+        oldRaw: String?, keep: Uri? = null, changingKey: String
+    ) {
         val old = oldRaw?.let { try { Uri.parse(it) } catch (e: Exception) { null } }
             ?: return
         if (old == keep) return
+        if (com.tharunbirla.librecuts.utils.ExportFolders
+                .isUsedByOtherDestination(this, old, changingKey)
+        ) return
         try {
             contentResolver.releasePersistableUriPermission(
                 old,
@@ -745,7 +752,7 @@ class MainActivity : AppCompatActivity() {
                 if (which == 0) {
                     launcher.launch(null)
                 } else {
-                    releaseFolderGrant(prefs.getString(prefKey, null))
+                    releaseFolderGrant(prefs.getString(prefKey, null), changingKey = prefKey)
                     prefs.edit().remove(prefKey).apply()
                     updateExportFolderUI(prefKey, null, textView, defaultStringResId)
                 }

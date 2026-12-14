@@ -148,13 +148,26 @@ object StudioUi {
             layoutDirection = View.LAYOUT_DIRECTION_LTR
             progressTintList = android.content.res.ColorStateList.valueOf(ORANGE)
             thumbTintList = android.content.res.ColorStateList.valueOf(ORANGE)
+            // أسهم لوحة المفاتيح/إمكانية الوصول تغيّر التقدم بـ
+            // fromUser=true دون بدء/إنهاء لمس: بلا معاملة كاملة
+            // يضيع التراجع وإعادة مزامنة المعاينة النهائية
+            var touchTracking = false
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                     valueView.text = format(progress)
-                    if (fromUser) onChange(progress)
+                    if (!fromUser) return
+                    if (touchTracking) {
+                        onChange(progress)
+                    } else {
+                        onStart(); onChange(progress); onStop()
+                    }
                 }
-                override fun onStartTrackingTouch(sb: SeekBar?) = onStart()
-                override fun onStopTrackingTouch(sb: SeekBar?) = onStop()
+                override fun onStartTrackingTouch(sb: SeekBar?) {
+                    touchTracking = true; onStart()
+                }
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    touchTracking = false; onStop()
+                }
             })
         }
         root.addView(seekBar)

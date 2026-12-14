@@ -60,6 +60,17 @@ object ExportFolders {
             .mapTo(HashSet()) { it.first }
     }
 
+    /**
+     * هل وجهة أخرى (فيديو/صوت/لقطات) غير [exceptKey] تشير
+     * لنفس [uri]؟ المجلد الواحد قد يخدم وجهتين، وتحرير منح
+     * SAF عند تغيير إحداهما كان يكسر الأخرى الصامتة.
+     */
+    fun isUsedByOtherDestination(
+        context: Context, uri: Uri, exceptKey: String
+    ): Boolean = listOf(KEY_VIDEO, KEY_AUDIO, KEY_SNAPSHOT)
+        .filter { it != exceptKey }
+        .any { customTreeUri(context, it) == uri }
+
     /** اسم المجلد المختار للعرض، أو الافتراضي إن لم يُختر شيء. */
     fun label(context: Context, key: String, defaultLabel: String): String {
         val uri = customTreeUri(context, key) ?: return defaultLabel

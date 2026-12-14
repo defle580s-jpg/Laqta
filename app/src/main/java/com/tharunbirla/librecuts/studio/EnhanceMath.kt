@@ -69,6 +69,15 @@ object EnhanceMath {
     fun audioNr(strength: Float): Int =
         (4 + 20 * strength.coerceIn(0f, 1f)).roundToInt()
 
+    /**
+     * نصف قطر بحث deshake البديل: FFmpeg 8 يرفض rx إن لم يكن
+     * مضاعفاً لـ16، فالقوة تُقرَّب لأقرب قيمة صالحة 16/32/48/64
+     * (كانت 3% تولّد rx=17 فيفشل التصدير كله عند غياب vidstab).
+     */
+    fun deshakeRadius(strength: Float): Int =
+        (16 * (1 + (3 * strength.coerceIn(0f, 1f)).roundToInt()))
+            .coerceIn(16, 64)
+
     /** هدف loudnorm بـLUFS: ‎-23..-14. */
     fun loudnormTarget(strength: Float): Int =
         (-23 + 9 * strength.coerceIn(0f, 1f)).roundToInt()
@@ -100,7 +109,7 @@ object EnhanceMath {
             } else {
                 // deshake: بحث أوسع مع القوة، وحواف سوداء قد
                 // تظهر (معلن) لأنه بلا تكبير تعويضي
-                val rx = (16 + 48 * s).roundToInt()
+                val rx = deshakeRadius(s)
                 parts += "deshake=rx=$rx:ry=$rx"
             }
         }

@@ -332,7 +332,16 @@ class ExportEngine(private val context: Context) {
                         Environment.DIRECTORY_PICTURES + "/Laqta"
                     )).first
                 } catch (e: ExportCancelled) {
-                    throw e
+                    // الفيديو نُشر فعلاً قبل الغلاف: إلغاء الغلاف
+                    // ليس إلغاء تصدير — أعد إيصال الفيديو بتحذير
+                    // بدل تقرير إلغاء يدفع لإعادة تصدير مكررة
+                    warning = listOfNotNull(
+                        warning,
+                        "حُفظ الفيديو كاملاً، وأُلغي حفظ صورة " +
+                            "الغلاف المنفصلة فقط — لا حاجة لإعادة " +
+                            "التصدير."
+                    ).joinToString(" ")
+                    null
                 } catch (e: Exception) {
                     warning = listOfNotNull(
                         warning,

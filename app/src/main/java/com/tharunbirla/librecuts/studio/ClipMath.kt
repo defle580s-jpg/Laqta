@@ -90,6 +90,32 @@ object ClipMath {
         return pts.last().speed
     }
 
+    /**
+     * أصغر طول مصدر يجب بقاؤه عند قصّ جهة التشغيل حتى لا تنزل مدة
+     * الخط الزمني عن [MIN_CLIP_MS]: الحدّ زمني لا مصدري، فمقطع
+     * 150ms عند ×0.1 (1500ms على الخط) يجوز قصّه لبقاء 50ms مصدر
+     * (500ms خط) ولا يُحبس عند 100ms مصدر. [fromStart] الباقي ذيل
+     * الجزء، وإلا رأسه، وخريطة السرعة الباقية هي ما يُقاس عليه.
+     * إن كانت المدة الحالية أصلاً ≤ الحد فلا تقصير (يبقى الكل).
+     */
+    fun minRetainedSourceMs(clip: VideoClip, fromStart: Boolean): Long {
+        val len = sourceLenMs(clip)
+        if (len <= 0L) return 0L
+        val total = sourceToProjectMs(clip, len.toDouble())
+        if (total <= MIN_CLIP_MS.toDouble()) return len
+        return if (fromStart) {
+            // أقصى قصّ من الرأس: زمنه على الخط ≤ total-MIN
+            val maxShorten = projectToSourceMs(
+                clip, total - MIN_CLIP_MS
+            ).toLong()
+            (len - maxShorten).coerceIn(1L, len)
+        } else {
+            // الباقي رأسٌ مدته على الخط MIN بالضبط
+            kotlin.math.ceil(projectToSourceMs(clip, MIN_CLIP_MS.toDouble()) - 1e-6)
+                .toLong().coerceIn(1L, len)
+        }
+    }
+
     /** السرعة اللحظية عند إزاحة مشروع داخل المقطع. */
     fun speedAtProjectOffset(clip: VideoClip, offsetMs: Long): Float {
         if (clip.isImage || isFreeze(clip)) return 1f
@@ -258,10 +284,17 @@ object ClipMath {
         return expr ?: "T"
     }
 
+    /** أقصى انحراف زمني مسموح بين الصوت والصورة داخل قطعة atempo. */
+    const val MAX_AUDIO_RAMP_ERROR_MS = 40.0
+
     /**
      * قطع الصوت لمنحنى السرعة: (بداية d بالملي، نهاية d، سرعة متوسطة)
-     * لكل قطعة بين نقطتين — atempo ثابت لكل قطعة بمدة مطابقة تماماً
-     * لزمن المنحنى، والنغمة محفوظة.
+     * atempo ثابت لكل قطعة بمدة مطابقة تماماً لزمن المنحنى عند
+     * طرفيها، والنغمة محفوظة. مطابقة الطرفين وحدها لا تكفي: حدث
+     * داخل منحدر طويل كان يصل صوتاً قبل صورته بثوانٍ لأن متوسطاً
+     * واحداً يغطي القطعة كلها، لذا تُقسّم كل قطعة منحدر حتى يبقى
+     * أقصى انحراف داخلي ≤ [MAX_AUDIO_RAMP_ERROR_MS]. السرعة
+     * الثابتة (بلا منحنى أو منحنى مسطّح) تبقى قطعة واحدة.
      */
     fun audioSegments(clip: VideoClip): List<Triple<Long, Long, Double>> {
         val len = sourceLenMs(clip)
@@ -271,19 +304,77 @@ object ClipMath {
                 Triple(0L, len, finiteSpeed(clip.speed).toDouble())
             )
         }
-        val result = mutableListOf<Triple<Long, Long, Double>>()
+        // حدود تقسيم (مسافة مصدر) عبر المنحنى كله
+        val bounds = mutableListOf(0.0)
         for (i in 0 until pts.lastIndex) {
-            val start = (pts[i].u * len).toLong()
-            val end = if (i == pts.lastIndex - 1) len else (pts[i + 1].u * len).toLong()
+            val x0 = pts[i].u.toDouble() * len
+            val x1 = pts[i + 1].u.toDouble() * len
+            if (x1 <= x0) continue
+            subdivideRamp(
+                x0, x1,
+                pts[i].speed.toDouble(), pts[i + 1].speed.toDouble(),
+                depth = 0, out = bounds
+            )
+        }
+        if (bounds.last() < len.toDouble()) bounds += len.toDouble()
+        val result = mutableListOf<Triple<Long, Long, Double>>()
+        for (i in 0 until bounds.lastIndex) {
+            val start = kotlin.math.round(bounds[i]).toLong()
+                .coerceIn(0L, len)
+            val end = if (i == bounds.lastIndex - 1) len
+                else kotlin.math.round(bounds[i + 1]).toLong()
+                    .coerceIn(0L, len)
             if (end <= start) continue
             val segTime = segmentTime(
                 (end - start).toDouble(),
-                pts[i].speed.toDouble(), pts[i + 1].speed.toDouble()
+                speedAtU(clip, start.toDouble() / len).toDouble(),
+                speedAtU(clip, end.toDouble() / len).toDouble()
             )
             val avg = if (segTime > 0.0) (end - start) / segTime else 1.0
-            result += Triple(start, end, avg)
+            val prev = result.lastOrNull()
+            if (prev != null && prev.second == start &&
+                kotlin.math.abs(prev.third - avg) <= 1e-6 * avg
+            ) {
+                // سرعة ثابتة عبر حدود متجاورة: قطعة واحدة لا سلسلة
+                result[result.lastIndex] = Triple(prev.first, end, prev.third)
+            } else {
+                result += Triple(start, end, avg)
+            }
         }
         return result.ifEmpty { listOf(Triple(0L, len, 1.0)) }
+    }
+
+    /**
+     * تقسيم منحدر [x0]..[x1] سرعتاه الطرفيتان [s0]/[s1] (خطية بينهما)
+     * نصفين حتى ينحصر انحراف atempo الثابت عن زمن الصورة. الانحراف
+     * أقصاه حيث السرعة اللحظية = متوسط القطعة، ويُحسب تحليلياً.
+     * يضيف نهايات القطع المقبولة إلى [out] بترتيبها.
+     */
+    private fun subdivideRamp(
+        x0: Double, x1: Double, s0: Double, s1: Double,
+        depth: Int, out: MutableList<Double>
+    ) {
+        val segLen = x1 - x0
+        val segTime = segmentTime(segLen, s0, s1)
+        val avg = if (segTime > 0.0) segLen / segTime else s0
+        // موضع تساوي السرعة اللحظية مع المتوسط (أقصى انحراف)
+        val error = if (kotlin.math.abs(s1 - s0) < 1e-9 ||
+            avg <= minOf(s0, s1) || avg >= maxOf(s0, s1)
+        ) 0.0 else {
+            val xStar = segLen * (avg - s0) / (s1 - s0)
+            val videoAt = segmentTime(xStar, s0, avg)
+            kotlin.math.abs(videoAt - xStar / avg)
+        }
+        if (error <= MAX_AUDIO_RAMP_ERROR_MS || depth >= 12 ||
+            segLen <= 10.0
+        ) {
+            out += x1
+            return
+        }
+        val mid = (x0 + x1) / 2.0
+        val sMid = (s0 + s1) / 2.0
+        subdivideRamp(x0, mid, s0, sMid, depth + 1, out)
+        subdivideRamp(mid, x1, sMid, s1, depth + 1, out)
     }
 
     /** تنسيق سرعة للعرض: ×0.50 / ×1.00 / ×2.35 */

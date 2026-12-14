@@ -18,7 +18,7 @@
     <string name="str_low_quality_fastest">Низкое качество (Быстрое)</string>
     <string name="str_smallest_file_size_fastest_exp">Наименьший размер файла, быстрая скорость экспорта</string>
     <string name="str_export_location">Папка экспорта</string>
-    <string name="str_downloads_librecuts">Загрузки/LibreCuts</string>
+    <string name="str_downloads_librecuts">Загрузки/Laqta</string>
     <string name="str_preview">ПРЕДПРОСМОТР</string>
     <string name="str_0_00_0_00">0:00 / 0:00</string>
     <string name="str_timeline_empty">Временная дорожка пуста</string>
@@ -82,7 +82,7 @@
     <string name="str_settings">Настройки</string>
     <string name="str_general">Общее</string>
     <string name="str_export_folder">Папка для экспорта</string>
-    <string name="str_default_movies_librecuts">По умолчанию (Видео/LibreCuts)</string>
+    <string name="str_default_movies_librecuts">По умолчанию (Видео/Laqta)</string>
     <string name="str_check_for_updates">Проверить наличие обновлений</string>
     <string name="str_manually_check_for_the_latest">Проверить последнюю версию вручную</string>
     <string name="str_v1_0_beta4">v1.0-beta5</string>
@@ -151,8 +151,8 @@
     <string name="str_video_export_folder">Папка экспорта видео</string>
     <string name="str_audio_export_folder">Папка экспорта аудио</string>
     <string name="str_snapshot_export_folder">Папка экспорта снимков</string>
-    <string name="str_default_music_librecuts">По умолчанию (Музыка/LibreCuts)</string>
-    <string name="str_default_pictures_librecuts">По умолчанию (Изображения/LibreCuts)</string>
+    <string name="str_default_music_librecuts">По умолчанию (Музыка/Laqta)</string>
+    <string name="str_default_pictures_librecuts">По умолчанию (Изображения/Laqta)</string>
     <string name="str_app_language">Язык приложения</string>
     <string name="str_system_default">Как в системе</string>
     <string name="str_opacity">Прозрачность</string>
@@ -176,4 +176,9 @@
     <string name="str_haptic_feedback">Виброотклик</string>
     <string name="str_haptic_enabled_desc">Включено (вибрация в приложении активна)</string>
     <string name="str_haptic_disabled_desc">Выключено (вибрация в приложении отключена)</string>
+    <string name="error_code_value">Код ошибки: %1$s</string>
+    <string name="error_app_version_value">Версия приложения: %1$s</string>
+    <string name="error_device_value">Устройство: %1$s %2$s</string>
+    <string name="error_android_version_value">Версия Android: %1$s (API %2$d)</string>
+    <string name="error_no_log">Журнал недоступен</string>
 </resources>

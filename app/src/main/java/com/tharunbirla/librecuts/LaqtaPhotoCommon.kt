@@ -23,6 +23,7 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
+import java.io.File
 import java.io.OutputStream
 import kotlin.math.max
 import kotlin.math.min
@@ -156,9 +157,14 @@ object LaqtaPhoto {
     fun loadBitmap(ctx: Context, uri: Uri, maxDim: Int = MAX_DIM): Bitmap? {
         return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            ctx.contentResolver.openInputStream(uri)?.use {
+            // فكّ الحدود فقط يعيد null حتى لصورة صالحة: نفحص
+            // غياب التيار وحده ونتجاهل قيمة الإرجاع، والتحقق
+            // من الأبعاد يأتي تالياً
+            val boundsStream = ctx.contentResolver.openInputStream(uri)
+                ?: return null
+            boundsStream.use {
                 BitmapFactory.decodeStream(it, null, bounds)
-            } ?: return null
+            }
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
             var sample = 1
             while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxDim) sample *= 2
@@ -253,6 +259,7 @@ object LaqtaPhoto {
      * Saves to Pictures/Laqta via MediaStore. [format] "jpg" or "png".
      * Returns display name on success, null on failure. Call off the UI thread.
      */
+    @Suppress("DEPRECATION") // DATA/المجلد العام قبل Q فقط
     fun saveToGallery(ctx: Context, bmp: Bitmap, format: String, quality: Int, prefix: String): String? {
         val isPng = format.equals("png", ignoreCase = true)
         val name = "${prefix}_${System.currentTimeMillis()}.${if (isPng) "png" else "jpg"}"
@@ -279,6 +286,16 @@ object LaqtaPhoto {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Laqta")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
+            } else {
+                // قبل Q لا RELATIVE_PATH: بلا مسار صريح يقع الحفظ
+                // في جذر Pictures لا Pictures/Laqta المعروضة
+                val dir = File(
+                    Environment.getExternalStoragePublicDirectory(
+                        Environment.DIRECTORY_PICTURES
+                    ), "Laqta"
+                )
+                if (!dir.exists()) dir.mkdirs()
+                put(MediaStore.Images.Media.DATA, File(dir, name).absolutePath)
             }
         }
         val resolver = ctx.contentResolver

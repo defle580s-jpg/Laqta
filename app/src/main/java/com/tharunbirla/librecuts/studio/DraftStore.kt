@@ -9,6 +9,25 @@ import java.io.File
 object DraftStore {
     private val gson: Gson = GsonBuilder().create()
 
+    // ترتيب لقطات الحفظ ومنع بعث المحذوفة (مراجعة معمارية):
+    // كل لقطة تحجز مراجعة لحظة إنشائها (لا لحظة وصولها للقرص)،
+    // فحفظ تلقائي قديم في الطابور لا يكتب فوق لقطة أحدث كتبها
+    // حوار المسودات، والحذف يضع شاهداً عند آخر مراجعة محجوزة
+    // فلا تُحيي كتابة سابقة للحذفِ المسودةَ. لقطة تُنشأ بعد
+    // الحذف (تعديل جديد مقصود) مراجعتها أعلى فتُقبل وتمسح الشاهد.
+    private val claimedRevision = HashMap<String, Long>()
+    private val writtenRevision = HashMap<String, Long>()
+    private val deletedAtRevision = HashMap<String, Long>()
+
+    /** حجز مراجعة لقطة لحظة إنشائها؛ مرّرها إلى [saveJson]. */
+    @Synchronized
+    fun claimRevision(id: String): Long {
+        val safe = safeId(id)
+        val next = (claimedRevision[safe] ?: 0L) + 1L
+        claimedRevision[safe] = next
+        return next
+    }
+
     private fun dir(context: Context): File =
         File(context.filesDir, "studio_drafts").apply { if (!exists()) mkdirs() }
 
@@ -30,8 +49,18 @@ object DraftStore {
     }
 
     fun save(context: Context, project: StudioProject): Boolean {
+        // إعادة تسمية/نسخ مسودة حُذفت بعد قراءتها لا تُحييها:
+        // الحفظ الداخلي بلا لقطة محجوزة قبل الحذف يُرفض مع الشاهد
+        // الفحص والحجز تحت نفس القفل: حذف بينهما كان يجعل
+        // الحجز أعلى من الشاهد فيُحيي المسودة رغم الحذف
+        val revision = synchronized(this) {
+            if (deletedAtRevision.containsKey(safeId(project.id))) {
+                return false
+            }
+            claimRevision(project.id)
+        }
         project.updatedAt = System.currentTimeMillis()
-        return saveJson(context, project.id, toJson(project))
+        return saveJson(context, project.id, toJson(project), revision)
     }
 
     /**
@@ -47,19 +76,35 @@ object DraftStore {
         id.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
             .ifEmpty { newId() }
 
+    /**
+     * [revision] من [claimRevision] لحظة إنشاء اللقطة. لقطة أقدم
+     * من آخر مكتوبة ناجحة تُتخطى وتعيد true (الأحدث محفوظة
+     * أصلاً)، ولقطة سابقة لحذف المسودة تُرفض بـfalse.
+     */
     @Synchronized
-    fun saveJson(context: Context, id: String, json: String): Boolean {
+    fun saveJson(
+        context: Context, id: String, json: String,
+        revision: Long = claimRevision(id)
+    ): Boolean {
         val safeId = safeId(id)
+        val tombstone = deletedAtRevision[safeId]
+        if (tombstone != null) {
+            if (revision <= tombstone) return false
+            deletedAtRevision.remove(safeId)
+        }
+        if (revision < (writtenRevision[safeId] ?: 0L)) return true
         val tmp = File(dir(context), "$safeId.${System.nanoTime()}.tmp")
         return try {
             tmp.writeText(json)
             val dest = File(dir(context), "$safeId.json")
             if (tmp.renameTo(dest)) {
+                writtenRevision[safeId] = revision
                 true
             } else {
                 // بعض أنظمة الملفات لا تستبدل بالrename: انسخ ثم احذف المؤقت
                 tmp.copyTo(dest, overwrite = true)
                 tmp.delete()
+                writtenRevision[safeId] = revision
                 true
             }
         } catch (e: Exception) {
@@ -92,8 +137,19 @@ object DraftStore {
             ?: emptyArray())
             .count { it.length() in 1..MAX_DRAFT_BYTES }
 
-    fun delete(context: Context, id: String): Boolean =
-        File(dir(context), "${safeId(id)}.json").delete()
+    /**
+     * حذف نهائي: الشاهد عند آخر مراجعة محجوزة يمنع أي حفظ في
+     * الطابور أُنشئ قبل الحذف من إعادة إنشاء الملف بعده.
+     * true إن غاب الملف بعد المحاولة فعلاً.
+     */
+    @Synchronized
+    fun delete(context: Context, id: String): Boolean {
+        val safe = safeId(id)
+        deletedAtRevision[safe] = claimedRevision[safe] ?: 0L
+        val dest = File(dir(context), "$safe.json")
+        dest.delete()
+        return !dest.exists()
+    }
 
     /** إعادة تسمية مسودة محفوظة؛ false إن غابت أو الاسم فارغ. */
     fun rename(context: Context, id: String, rawName: String): Boolean {
@@ -168,6 +224,16 @@ object TemplateStore {
             }
             .sortedByDescending { it.createdAt }
 
-    fun delete(context: Context, id: String): Boolean =
-        File(dir(context), "${safeId(id)}.json").delete()
+    /**
+     * حذف نهائي: الشاهد عند آخر مراجعة محجوزة يمنع أي حفظ في
+     * الطابور أُنشئ قبل الحذف من إعادة إنشاء الملف بعده.
+     * true إن غاب الملف بعد المحاولة فعلاً.
+     */
+    @Synchronized
+    fun delete(context: Context, id: String): Boolean {
+        val safe = safeId(id)
+        val dest = File(dir(context), "$safe.json")
+        dest.delete()
+        return !dest.exists()
+    }
 }

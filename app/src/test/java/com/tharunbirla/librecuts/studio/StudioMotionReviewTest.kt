@@ -157,7 +157,7 @@ class StudioMotionReviewTest {
         c.motion = ClipMotion(
             keyframes = mutableListOf(
                 ClipKeyframe(0L, 0.5f, 0.5f, 1f, 0f, 1f),
-                ClipKeyframe(7900L, 0.5f, 0.5f, 2f, 0f, 0.5f),
+                ClipKeyframe(7990L, 0.5f, 0.5f, 2f, 0f, 0.5f),
                 ClipKeyframe(8000L, 0.5f, 0.5f, 3f, 0f, 0f)
             )
         )

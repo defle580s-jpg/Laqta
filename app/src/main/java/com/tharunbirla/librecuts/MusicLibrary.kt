@@ -74,6 +74,9 @@ object MusicLibraryStore {
 
     private const val DIR_NAME = "music_library"
     private const val INDEX_NAME = "index.json"
+    // أسماء محذوفة من المكتبة وبقي ملفها لمرجع مشروع: لا
+    // تُتبنّى مجدداً إن تلف الفهرس وأُعيد بناؤه من الملفات
+    private const val DELETED_NAME = ".deleted_names"
     private val lock = Any()
 
     private data class Entry(
@@ -151,18 +154,106 @@ object MusicLibraryStore {
         val entries = readIndex(d)
         val alive = entries.filter { File(d, it.fileName).isFile }
         if (alive.size != entries.size) writeIndex(d, alive)
+        pruneDeleted(context, d, alive.mapTo(HashSet()) { it.fileName })
         alive.sortedByDescending { it.addedAt }.map { it.toPick(d) }
     }
 
-    /** يحذف الملف من مكتبة التطبيق وفهرسها. يعيد true إن حُذف شيء فعلاً. */
+    /**
+     * ملفات حُذفت من المكتبة وبقيت لمرجع مسودة: إن زال المرجع
+     * (حُذفت المسودة/أُزيل الصوت منها) يُحذف الملف فعلاً هنا.
+     */
+    private fun pruneDeleted(context: Context, d: File, indexed: Set<String>) {
+        val deleted = readDeleted(d)
+        if (deleted.isEmpty()) return
+        val candidates = deleted.filter { it !in indexed }
+        if (candidates.isEmpty()) return
+        val referenced = draftReferencedNames(context, candidates.toSet())
+        var changed = false
+        for (name in candidates) {
+            if (name in referenced) continue
+            val f = File(d, name)
+            if (!f.exists() || f.delete()) {
+                deleted.remove(name); changed = true
+            }
+        }
+        if (changed) writeDeleted(d, deleted)
+    }
+
+    /**
+     * يحذف العنصر من مكتبة التطبيق. الملف نفسه لا يُحذف ما
+     * دامت مسودة محفوظة تشير إليه (حذفه كان يُفشل تصدير
+     * المشروع)؛ يبقى خارج الفهرس ويُنظَّف في [list] متى زال
+     * المرجع. يعيد true إن حُذف شيء فعلاً، وfalse إن فشل
+     * التزام الفهرس فبقي العنصر كما هو.
+     */
     fun delete(context: Context, pick: MusicPick): Boolean = synchronized(lock) {
         val d = dir(context)
         val file = fileInLibrary(d, pick.uri) ?: return@synchronized false
         val entries = readIndex(d)
         val removedEntry = entries.removeAll { it.fileName == file.name }
-        if (removedEntry) writeIndex(d, entries)
+        if (removedEntry && !writeIndex(d, entries)) {
+            return@synchronized false
+        }
+        if (file.exists() &&
+            draftReferencedNames(context, setOf(file.name)).isNotEmpty()
+        ) {
+            val deleted = readDeleted(d)
+            if (deleted.add(file.name)) writeDeleted(d, deleted)
+            return@synchronized removedEntry
+        }
         val deletedFile = if (file.exists()) file.delete() else false
+        if (deletedFile) {
+            val deleted = readDeleted(d)
+            if (deleted.remove(file.name)) writeDeleted(d, deleted)
+        }
         removedEntry || deletedFile
+    }
+
+    /**
+     * من [names] ما تشير إليه مسودة محفوظة (filesDir/studio_drafts
+     * ‏JSON يحمل uri الملف واسمه الفريد). مسودة ضخمة/غير مقروءة
+     * تُعامل كمرجع لكل الأسماء: الإبقاء أأمن من كسر مشروع.
+     */
+    private fun draftReferencedNames(
+        context: Context, names: Set<String>
+    ): Set<String> {
+        if (names.isEmpty()) return emptySet()
+        val drafts = File(context.filesDir, "studio_drafts")
+        val files = drafts.listFiles { f ->
+            f.isFile && f.name.endsWith(".json")
+        } ?: return emptySet()
+        val found = mutableSetOf<String>()
+        for (f in files) {
+            val text = try {
+                if (f.length() > 16L * 1024 * 1024) return names
+                f.readText()
+            } catch (e: Exception) {
+                return names
+            }
+            for (name in names) if (name in text) found.add(name)
+            if (found.size == names.size) break
+        }
+        return found
+    }
+
+    private fun readDeleted(d: File): MutableSet<String> = try {
+        File(d, DELETED_NAME).takeIf { it.isFile }
+            ?.readLines()?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }?.toMutableSet()
+            ?: mutableSetOf()
+    } catch (e: Exception) {
+        mutableSetOf()
+    }
+
+    private fun writeDeleted(d: File, names: Set<String>) {
+        try {
+            val f = File(d, DELETED_NAME)
+            if (names.isEmpty()) f.delete()
+            else f.writeText(names.joinToString("\n"))
+        } catch (e: Exception) {
+            // فشل العلامة لا يُفشل الحذف؛ أقصاه عودة العنصر
+            // للمكتبة إن تلف الفهرس وأُعيد بناؤه لاحقاً
+        }
     }
 
     /** يغيّر الاسم المعروض فقط (اسم الملف على القرص ثابت). */
@@ -183,8 +274,8 @@ object MusicLibraryStore {
                     Entry(file.name, clean, durationOf(file), pick.source, file.lastModified())
                 )
             }
+            // نجاح معلن فقط إن التزم الفهرس فعلاً
             writeIndex(d, entries)
-            true
         }
     }
 
@@ -193,7 +284,14 @@ object MusicLibraryStore {
     private fun Entry.toPick(d: File): MusicPick =
         MusicPick(Uri.fromFile(File(d, fileName)), name, durationMs, source)
 
-    private fun register(context: Context, dest: File, displayName: String, source: String): MusicPick {
+    /**
+     * تسجيل النسخة في الفهرس. null إن فشل التزام الفهرس:
+     * تُحذف النسخة اليتيمة ويبقى المصدر عند المتصل لإعادة
+     * المحاولة، بدل إعلان «حُفظ في مكتبتك» لعنصر لن يظهر.
+     */
+    private fun register(
+        context: Context, dest: File, displayName: String, source: String
+    ): MusicPick? {
         val d = dir(context)
         var cleanName = displayName.trim().ifEmpty { dest.nameWithoutExtension }
         // اسم معروض بلا امتداد ملف (مثل «أغنية.mp3» تصبح «أغنية»).
@@ -205,7 +303,10 @@ object MusicLibraryStore {
         val entries = readIndex(d)
         entries.removeAll { it.fileName == dest.name }
         entries.add(entry)
-        writeIndex(d, entries)
+        if (!writeIndex(d, entries)) {
+            dest.delete()
+            return null
+        }
         return entry.toPick(d)
     }
 
@@ -280,8 +381,13 @@ object MusicLibraryStore {
         }
         // لا فهرس (أو تالف): تبنّي الملفات الصوتية الموجودة في المجلد.
         val rebuilt = mutableListOf<Entry>()
+        val deleted = readDeleted(d)
         d.listFiles()?.forEach { file ->
-            if (file.isFile && file.name != INDEX_NAME && file.length() > 0L) {
+            if (file.isFile && file.name != INDEX_NAME &&
+                !file.name.startsWith(".") &&
+                !file.name.endsWith(".tmp") &&
+                file.name !in deleted && file.length() > 0L
+            ) {
                 rebuilt.add(
                     Entry(
                         fileName = file.name,
@@ -297,8 +403,14 @@ object MusicLibraryStore {
         return rebuilt
     }
 
-    private fun writeIndex(d: File, entries: List<Entry>) {
-        try {
+    /**
+     * كتابة الفهرس ذرياً (مؤقت + rename فوق القديم) مع إعادة
+     * نتيجة الالتزام: فشلها كان صامتاً فيُعلن حفظ/إعادة تسمية
+     * لم يحدثا ويختفي العنصر من القائمة التالية.
+     */
+    private fun writeIndex(d: File, entries: List<Entry>): Boolean {
+        val tmp = File(d, "$INDEX_NAME.tmp")
+        return try {
             val array = JSONArray()
             entries.forEach { entry ->
                 array.put(
@@ -310,9 +422,20 @@ object MusicLibraryStore {
                         .put("addedAt", entry.addedAt)
                 )
             }
-            File(d, INDEX_NAME).writeText(array.toString())
+            FileOutputStream(tmp).use { out ->
+                out.write(array.toString().toByteArray(Charsets.UTF_8))
+                out.flush()
+                out.fd.sync()
+            }
+            if (tmp.renameTo(File(d, INDEX_NAME))) {
+                true
+            } else {
+                tmp.delete()
+                false
+            }
         } catch (e: Exception) {
-            // فشل كتابة الفهرس لا يجب أن يُسقط العملية؛ سيُعاد بناؤه من الملفات لاحقاً.
+            tmp.delete()
+            false
         }
     }
 }

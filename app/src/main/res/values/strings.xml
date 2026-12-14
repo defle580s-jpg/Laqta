@@ -312,4 +312,9 @@
     <string name="str_folder_unavailable">⚠ %1$s — no longer available, choose it again or reset to default</string>
     <string name="str_drafts_one">1 saved draft — continue where you left off</string>
     <string name="str_drafts_many">%1$d saved drafts — continue where you left off</string>
+    <string name="error_code_value">Error code: %1$s</string>
+    <string name="error_app_version_value">App version: %1$s</string>
+    <string name="error_device_value">Device: %1$s %2$s</string>
+    <string name="error_android_version_value">Android version: %1$s (API %2$d)</string>
+    <string name="error_no_log">No log available</string>
 </resources>

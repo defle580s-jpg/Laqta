@@ -52,6 +52,13 @@ class StudioEnhanceTest {
         assertEquals(-23, EnhanceMath.loudnormTarget(0f))
         assertEquals(-14, EnhanceMath.loudnormTarget(1f))
         assertEquals(-23, EnhanceMath.loudnormTarget(-2f))
+        // deshake: مضاعفات 16 فقط (FFmpeg 8 يرفض غيرها)
+        assertEquals(16, EnhanceMath.deshakeRadius(0f))
+        assertEquals(16, EnhanceMath.deshakeRadius(0.03f))
+        assertEquals(32, EnhanceMath.deshakeRadius(0.25f))
+        assertEquals(48, EnhanceMath.deshakeRadius(0.5f))
+        assertEquals(64, EnhanceMath.deshakeRadius(1f))
+        assertEquals(64, EnhanceMath.deshakeRadius(9f))
     }
 
     @Test fun emptyEnhanceNoFiltersAndLegacyChain() {
@@ -83,7 +90,7 @@ class StudioEnhanceTest {
         assertTrue(pre.contains("optzoom=1:zoom=6"))
         // بلا ملف تحويلات: بديل deshake
         val fallback = EnhanceMath.preFilters(c, null)
-        assertTrue(fallback.contains("deshake=rx=40:ry=40"))
+        assertTrue(fallback.contains("deshake=rx=48:ry=48"))
         assertFalse(fallback.contains("vidstab"))
         // صورة/تجميد: لا تثبيت
         val img = clip(image = true)

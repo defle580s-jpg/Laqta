@@ -43,13 +43,22 @@ object ClipOps {
         MotionOps.clampCameraDuration(clip)
     }
 
+    /** هل تتسع القائمة لـ[needed] مقاطع دون أن يُسقط التطبيع موجوداً؟ */
+    private fun hasClipSlots(project: StudioProject, needed: Int = 1): Boolean =
+        project.clips.size + needed <= StudioProject.MAX_CLIPS
+
     /**
-     * إضافة مقطع بعد [afterId] إن وُجد وإلا في النهاية. يعيد موضعه.
+     * إضافة مقطع بعد [afterId] إن وُجد وإلا في النهاية. يعيد موضعه،
+     * أو -1 عند امتلاء السعة (قبل نقل أي انتقال أو إدخال) حتى لا
+     * يُسقط التطبيع المقطع الأخير الموجود ويُبلَّغ عن نجاح كاذب؛
+     * على المستدعي إظهار فشل السعة، واختيار متعدد الملفات يُفحص
+     * كل ملف فيه على حدة فلا يُطرد موجود بأيٍّ منها.
      * انتقال الحدّ الذي انقسم بالإدخال ينتقل للمقطع المُدخل (يبقى
      * على الحدّ المؤدي للمقطع التالي الأصلي) بدل أن يضيع أو يلتصق
      * بحدّ جديد لم يُختر له.
      */
     fun addClip(project: StudioProject, clip: VideoClip, afterId: String? = null): Int {
+        if (!hasClipSlots(project)) return -1
         val after = project.clips.indexOfFirst { it.id == afterId }
         val index = if (after >= 0) after + 1 else project.clips.size
         val predecessor = project.clips.getOrNull(index - 1)
@@ -76,6 +85,9 @@ object ClipOps {
         if (index < 0) return null
         val clip = project.clips[index]
         if (clip.locked) return null
+        // سعة ممتلئة: التقسيم كان يقصّر الأصل ثم يُسقط التطبيع
+        // النصف الأيمن الجديد ويُبلَّغ عن نجاح. ارفض قبل أي تعديل
+        if (!hasClipSlots(project)) return null
         // تقسيم داخل نافذة انتقال يمسّ هذا المقطع (صادراً أو
         // وارداً) كان يزيح بداية التالي ويطيل المشروع بمقدار
         // ما تبقّى من النافذة لأن النصفين لا انتقال بينهما
@@ -166,6 +178,9 @@ object ClipOps {
         val index = project.clips.indexOfFirst { it.id == clipId }
         if (index < 0) return null
         if (project.clips[index].locked) return null
+        // سعة ممتلئة: النسخة كانت تبقى ويُسقط التطبيع آخر مقطع
+        // موجود. ارفض قبل مسح/نقل انتقال الأصل
+        if (!hasClipSlots(project)) return null
         val copy = copyOf(project.clips[index])
         copy.locked = false
         // النسخة ترث انتقال الحدّ التالي، وبين الأصل ونسخته لا انتقال
@@ -253,12 +268,10 @@ object ClipOps {
                 // موجب = تقصير من هذه الحافة، سالب = تمديد إن توفر مصدر
                 val shortenProject = if (leftEdge) deltaProject else -deltaProject
                 val shortenSource = (shortenProject * edgeSpeed).toLong()
+                // حدّ البقاء زمني داخل trimPlaybackSide (مدة خط لا
+                // طول مصدر): إعادة فرض 100ms مصدر هنا كانت تحبس
+                // مقطعاً بطيئاً قصيراً فوق حدّه الزمني بكثير
                 trimPlaybackSide(clip, fromStart = leftEdge, shortenSourceMs = shortenSource)
-                if (ClipMath.sourceLenMs(clip) < ClipMath.MIN_CLIP_MS) {
-                    // لا نسمح بانهيار المقطع: أعد أقصى قص ممكن
-                    val excess = ClipMath.MIN_CLIP_MS - ClipMath.sourceLenMs(clip)
-                    trimPlaybackSide(clip, fromStart = leftEdge, shortenSourceMs = -excess)
-                }
                 if (len == ClipMath.sourceLenMs(clip) && shortenSource != 0L) {
                     // وصل حد المصدر ولم يتغير شيء
                 }
@@ -327,10 +340,14 @@ object ClipOps {
             !fromStart && !clip.reversed -> clip.sourceDurationMs - segEnd
             else -> segStart
         }
-        // lenBefore قد يكون أصغر من MIN_CLIP_MS (نصف تقسيم بطيء/مصدر
-        // قصير): الحد الأعلى السالب كان يجعل coerceIn ينهار عند قصه
+        // أقصى تقصير يبقي مدة الخط ≥ MIN_CLIP_MS بخريطة سرعة الجزء
+        // الباقي، لا يبقي MIN_CLIP_MS من المصدر: 150ms عند ×0.1
+        // (1500ms خط) تُقصّ إلى 50ms مصدر (500ms خط) ولا تُحبس
+        // عند 1000ms خط. وlenBefore الأصغر من الحد لا ينهار به
+        // coerceIn لأن الباقي الأدنى لا يتجاوز الطول الحالي
+        val minRetained = ClipMath.minRetainedSourceMs(clip, fromStart)
         val shorten = shortenSourceMs.coerceIn(
-            -max(0L, extendRoom), max(0L, lenBefore - ClipMath.MIN_CLIP_MS)
+            -max(0L, extendRoom), max(0L, lenBefore - minRetained)
         )
         if (shorten == 0L) return
         // إعادة تطبيع المنحنى على النطاق الباقي من u
@@ -397,34 +414,61 @@ object ClipOps {
                 )
             }
             else -> {
-                val start = newStartMs.coerceIn(
-                    0L, max(0L, clip.sourceDurationMs - ClipMath.MIN_CLIP_MS)
+                // حدود مصدر بحدّ بقاء زمني لا مصدري: نافذة 50ms عند
+                // ×0.1 مدتها 500ms على الخط فصالحة وقابلة للتحرير،
+                // وفرض 100ms مصدر كان يحبسها. تُبنى النافذة أولاً
+                // بحدّ 1ms ثم تُوسَّع إن نزلت مدتها عن الحد الزمني
+                var start = newStartMs.coerceIn(
+                    0L, max(0L, clip.sourceDurationMs - 1L)
                 )
-                val end = newEndMs.coerceIn(
-                    start + ClipMath.MIN_CLIP_MS,
-                    max(start + ClipMath.MIN_CLIP_MS, clip.sourceDurationMs)
+                var end = newEndMs.coerceIn(
+                    start + 1L, max(start + 1L, clip.sourceDurationMs)
                 )
-                // منحنى: إعادة تطبيع على النطاق الجديد نسبة للقديم
-                val oldLen = ClipMath.sourceLenMs(clip).toDouble()
-                if (oldLen > 0.0 && ClipMath.hasCurve(clip)) {
-                    val segStart = clip.trimStartMs
-                    val segEnd = segStart + oldLen
-                    // نطاق التشغيل الجديد داخل إحداثي d القديم
-                    val dFrom: Double
-                    val dTo: Double
-                    if (clip.reversed) {
-                        dFrom = segEnd - end
-                        dTo = segEnd - start
-                    } else {
-                        dFrom = (start - segStart).toDouble()
-                        dTo = (end - segStart).toDouble()
-                    }
-                    clip.speedPoints = remapCurveRange(
-                        clip, dFrom / oldLen, dTo / oldLen
+                // مدة خط نافذة مرشحة بخريطة سرعتها المعاد تطبيعها،
+                // على نسخة حتى لا يتغير المقطع قبل حسم الحدود
+                fun candidateDurationMs(s: Long, e: Long): Double {
+                    val probe = clip.copy(
+                        trimStartMs = s,
+                        trimEndMs = if (e >= clip.sourceDurationMs) 0L else e,
+                        speedPoints = remappedCurveFor(clip, s, e)
+                    )
+                    return ClipMath.sourceToProjectMs(
+                        probe, (e - s).toDouble()
                     )
                 }
-                // إزاحة بداية التشغيل على الخط الزمني قبل
-                // تغيير القصّ، لتعديل كي فريم المقطع (2.3)
+                // توسيع النافذة القصيرة زمنياً: الطرف الذي لم يتحرك
+                // يثبت ويتراجع المتحرك، وإن تحركا معاً تُوسَّع النهاية
+                // ثم البداية. إن كان المصدر كله دون الحد الزمني أصلاً
+                // (قصير سريع) لا توسيع ممكن فيبقى المرشح كما هو
+                var guard = 0
+                while (guard++ < 4) {
+                    val dur = candidateDurationMs(start, end)
+                    if (dur >= ClipMath.MIN_CLIP_MS.toDouble() ||
+                        (start <= 0L && end >= clip.sourceDurationMs)
+                    ) break
+                    val span = (end - start).toDouble()
+                    val neededSpan = if (dur > 0.0) {
+                        kotlin.math.ceil(
+                            span * ClipMath.MIN_CLIP_MS / dur
+                        ).toLong()
+                    } else ClipMath.MIN_CLIP_MS
+                    val deficit = max(1L, neededSpan - (end - start))
+                    val oldStart = clip.trimStartMs
+                    val oldEnd = oldStart + ClipMath.sourceLenMs(clip)
+                    when {
+                        start != oldStart && end == oldEnd ->
+                            start = max(0L, start - deficit)
+                        end != oldEnd && start == oldStart ->
+                            end = min(clip.sourceDurationMs, end + deficit)
+                        end < clip.sourceDurationMs ->
+                            end = min(clip.sourceDurationMs, end + deficit)
+                        else -> start = max(0L, start - deficit)
+                    }
+                }
+                // إزاحة بداية التشغيل على الخط تُقاس بخريطة سرعة ما
+                // قبل القصّ حتماً: قياسها بالمنحنى المعاد تطبيعه على
+                // النافذة الجديدة مع حدود قديمة كان يزيح الكي فريم
+                // خطأً (منحدر 1×←3× مقصوص من ثانية 5: 2231 بدل 3466)
                 val segStart0 = clip.trimStartMs
                 val segEnd0 = segStart0 + ClipMath.sourceLenMs(clip)
                 val dFrom = if (clip.reversed) {
@@ -432,8 +476,8 @@ object ClipOps {
                 } else {
                     (start - segStart0).toDouble()
                 }
-                leftShiftMs = ClipMath.sourceToProjectMs(clip, dFrom)
-                    .toLong()
+                leftShiftMs = preTrimShiftMs(clip, dFrom)
+                clip.speedPoints = remappedCurveFor(clip, start, end)
                 clip.trimStartMs = start
                 clip.trimEndMs = if (end >= clip.sourceDurationMs) 0L else end
             }
@@ -441,6 +485,45 @@ object ClipOps {
         adjustMotionAfterTrim(clip, snapshot, leftShiftMs)
         project.normalize()
         return true
+    }
+
+    /** منحنى [clip] معاداً تطبيعه على نافذة مصدر [start]..[end] جديدة. */
+    private fun remappedCurveFor(
+        clip: VideoClip, start: Long, end: Long
+    ): MutableList<SpeedPoint> {
+        val oldLen = ClipMath.sourceLenMs(clip).toDouble()
+        if (oldLen <= 0.0 || !ClipMath.hasCurve(clip)) {
+            return clip.speedPoints.map { it.copy() }.toMutableList()
+        }
+        val segStart = clip.trimStartMs
+        val segEnd = segStart + oldLen
+        // نطاق التشغيل الجديد داخل إحداثي d القديم
+        val dFrom: Double
+        val dTo: Double
+        if (clip.reversed) {
+            dFrom = segEnd - end
+            dTo = segEnd - start
+        } else {
+            dFrom = (start - segStart).toDouble()
+            dTo = (end - segStart).toDouble()
+        }
+        return remapCurveRange(clip, dFrom / oldLen, dTo / oldLen)
+    }
+
+    /**
+     * زمن خط يقابل مسافة مصدر [dFrom] من بداية تشغيل [clip] بخريطته
+     * الحالية (قبل أي قصّ)، مع استقراء بسرعة الحافة خارج النطاق
+     * الحالي عند التمديد بدل تثبيته عند الصفر/النهاية.
+     */
+    private fun preTrimShiftMs(clip: VideoClip, dFrom: Double): Long {
+        val len = ClipMath.sourceLenMs(clip).toDouble()
+        val shift = when {
+            dFrom < 0.0 -> dFrom / ClipMath.speedAtU(clip, 0.0)
+            dFrom > len -> ClipMath.sourceToProjectMs(clip, len) +
+                (dFrom - len) / ClipMath.speedAtU(clip, 1.0)
+            else -> ClipMath.sourceToProjectMs(clip, dFrom)
+        }
+        return kotlin.math.round(shift).toLong()
     }
 
     private fun remapCurveRange(
@@ -488,6 +571,14 @@ object ClipOps {
         ) return null
         val offset = (atMs - project.clipStartMs(index))
             .coerceIn(0L, clip.durationMs)
+        val canSplit = offset >= ClipMath.MIN_CLIP_MS &&
+            offset <= clip.durationMs - ClipMath.MIN_CLIP_MS &&
+            ClipMath.sourceLenMs(clip) >= 2L
+        // حجز الخانات قبل التقسيم: تجميد داخل مقطع يحتاج خانة
+        // للنصف الأيمن وأخرى للتجميد، وبـ511 مقطعاً كان التقسيم
+        // يأخذ الأخيرة ثم يُسقط التطبيع النصف الأيمن عند إدخال
+        // التجميد مع تأكيد نجاح. تجميد الحافة يحتاج خانة واحدة
+        if (!hasClipSlots(project, if (canSplit) 2 else 1)) return null
         val frameSourceMs = ClipMath.sourceTimeAt(clip, offset)
             .coerceIn(0L, max(0L, clip.sourceDurationMs - 40L))
         val freeze = VideoClip(
@@ -529,8 +620,6 @@ object ClipOps {
                 }
             }
         )
-        val canSplit = offset >= ClipMath.MIN_CLIP_MS &&
-            offset <= clip.durationMs - ClipMath.MIN_CLIP_MS
         val split = if (canSplit) {
             splitClip(project, clipId, project.clipStartMs(index) + offset)
         } else null

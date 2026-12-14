@@ -231,7 +231,30 @@ class ClipPanel(private val context: Context, private val host: Host) {
         val trimMax = (sourceMs / 10L).toInt().coerceAtLeast(10)
         var trimStart = clip.trimStartMs
         var trimEnd = clip.trimStartMs + ClipMath.sourceLenMs(clip)
+        // أصغر بقاء مصدر يبقي مدة الخط ≥ الحد الزمني بخريطة سرعة
+        // الجزء الباقي: فرض 100ms مصدر كان يحبس مقطعاً بطيئاً
+        // قصيراً (150ms عند ×0.1) فوق حدّه الزمني بكثير
+        val minSpanFromStart = ClipMath.minRetainedSourceMs(clip, true)
+        val minSpanFromEnd = ClipMath.minRetainedSourceMs(clip, false)
+        // لقطة المقطع عند بدء إيماءة القص: كل تحديث يُشتق منها لا
+        // من الحالة المعدّلة، فإعادة المنزلق لموضعه الأصلي قبل
+        // الإفلات تستعيد الكي فريم التي تجاوزها السحب بدل فقدها
+        var trimGestureOriginal: VideoClip? = null
+        fun beginTrimGesture() {
+            trimGestureOriginal = clip.copy(
+                speedPoints = clip.speedPoints.map { it.copy() }
+                    .toMutableList(),
+                motion = clip.motion?.deepCopy()
+            )
+        }
         fun applyTrim(reload: Boolean) {
+            trimGestureOriginal?.let { original ->
+                clip.trimStartMs = original.trimStartMs
+                clip.trimEndMs = original.trimEndMs
+                clip.speedPoints = original.speedPoints
+                    .map { it.copy() }.toMutableList()
+                clip.motion = original.motion?.deepCopy()
+            }
             ClipOps.setTrim(project, clip.id, trimStart, trimEnd)
             host.changedClips(reload)
         }
@@ -240,15 +263,18 @@ class ClipPanel(private val context: Context, private val host: Host) {
                 context, "بداية القص", trimMax,
                 (trimStart / 10L).toInt().coerceIn(0, trimMax),
                 format = { AudioMath.formatTime(it * 10L) },
-                onStart = { host.pausePreview(); host.beginEdit() },
+                onStart = {
+                    host.pausePreview(); host.beginEdit(); beginTrimGesture()
+                },
                 onChange = { progress ->
                     trimStart = minOf(
-                        progress * 10L, trimEnd - ClipMath.MIN_CLIP_MS
+                        progress * 10L, trimEnd - minSpanFromStart
                     ).coerceAtLeast(0L)
                     applyTrim(reload = false)
                 },
                 onStop = {
                     applyTrim(reload = true)
+                    trimGestureOriginal = null
                     host.endEdit()
                     host.refreshClipPanel()
                 },
@@ -260,15 +286,18 @@ class ClipPanel(private val context: Context, private val host: Host) {
                 context, "نهاية القص", trimMax,
                 (trimEnd / 10L).toInt().coerceIn(0, trimMax),
                 format = { AudioMath.formatTime(it * 10L) },
-                onStart = { host.pausePreview(); host.beginEdit() },
+                onStart = {
+                    host.pausePreview(); host.beginEdit(); beginTrimGesture()
+                },
                 onChange = { progress ->
                     trimEnd = maxOf(
-                        progress * 10L, trimStart + ClipMath.MIN_CLIP_MS
+                        progress * 10L, trimStart + minSpanFromEnd
                     ).coerceAtMost(sourceMs)
                     applyTrim(reload = false)
                 },
                 onStop = {
                     applyTrim(reload = true)
+                    trimGestureOriginal = null
                     host.endEdit()
                     host.refreshClipPanel()
                 },
@@ -290,7 +319,7 @@ class ClipPanel(private val context: Context, private val host: Host) {
                     "البداية +إطار" to {
                         host.beginEdit()
                         trimStart = minOf(
-                            trimStart + frameMs, trimEnd - ClipMath.MIN_CLIP_MS
+                            trimStart + frameMs, trimEnd - minSpanFromStart
                         )
                         applyTrim(reload = true)
                         host.endEdit()
@@ -299,7 +328,7 @@ class ClipPanel(private val context: Context, private val host: Host) {
                     "النهاية −إطار" to {
                         host.beginEdit()
                         trimEnd = maxOf(
-                            trimEnd - frameMs, trimStart + ClipMath.MIN_CLIP_MS
+                            trimEnd - frameMs, trimStart + minSpanFromEnd
                         )
                         applyTrim(reload = true)
                         host.endEdit()
@@ -326,13 +355,33 @@ class ClipPanel(private val context: Context, private val host: Host) {
         column.addView(sectionTitle("السرعة"))
         val curveMode = clip.speedPoints.size >= 2
         if (!curveMode) {
+            // كي فريم بداية الإيماءة ومدتها: كل تحديث يعيد توقيتها
+            // من الأصل كما يفعل زر السرعة الجاهز عبر ClipOps.setSpeed،
+            // لا يتركها عند إزاحتها القديمة داخل مدة أقصر، ولا
+            // يركّب القياس على قياس سابق أثناء السحب
+            var speedGestureDurationMs = clip.durationMs
+            var speedGestureKeyframes: List<ClipKeyframe>? = null
             column.addView(
                 StudioUi.sliderRow(
                     context, "سرعة المقطع", 1000, speedToProgress(clip.speed),
                     format = { ClipMath.formatSpeed(progressToSpeed(it)) },
-                    onStart = { host.beginEdit() },
+                    onStart = {
+                        host.beginEdit()
+                        speedGestureDurationMs = clip.durationMs
+                        speedGestureKeyframes = clip.motion?.keyframes
+                            ?.map { it.copy() }
+                    },
                     onChange = { progress ->
                         clip.speed = progressToSpeed(progress)
+                        val originalKeyframes = speedGestureKeyframes
+                        if (originalKeyframes != null) {
+                            clip.motion?.keyframes = originalKeyframes
+                                .map { it.copy() }.toMutableList()
+                            MotionOps.scaleKeyframes(
+                                clip, speedGestureDurationMs, clip.durationMs
+                            )
+                            MotionOps.clampCameraDuration(clip)
+                        }
                         host.changedClips(reload = false)
                     },
                     onStop = {

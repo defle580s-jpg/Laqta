@@ -782,18 +782,32 @@ object ColorMath {
         val isIdentity: Boolean
             get() = isColorIdentity && sharpness < 0.001f && blur < 0.001f
 
-        /** مفتاح مقارنة/تخزين مؤقت (تقريب 3 خانات). */
-        fun signature(): String = listOf(
+        private fun sigOf(values: List<Float>): String =
+            values.joinToString(",") {
+                // -0.0 (حقل سالب × قوة صفر) كان يطبع «-0.000»
+                // فتختلف بصمة نفس الأثر الفعلي
+                String.format(
+                    Locale.US, "%.3f", if (abs(it) < 0.0005f) 0f else it
+                )
+            }
+
+        /** مفتاح مقارنة/تخزين مؤقت كامل (تقريب 3 خانات). */
+        fun signature(): String = sigOf(listOf(
             brightness, contrast, saturation, temperature, tint, shadows,
             highlights, fade, hueDeg, shadowR, shadowG, shadowB,
             highlightR, highlightG, highlightB, sharpness, blur
-        ).joinToString(",") {
-            // -0.0 (حقل سالب × قوة صفر) كان يطبع «-0.000»
-            // فتختلف بصمة نفس الأثر الفعلي
-            String.format(
-                Locale.US, "%.3f", if (abs(it) < 0.0005f) 0f else it
-            )
-        }
+        ))
+
+        /**
+         * مفتاح لوني فقط لجداول LUT التصدير: cubeText لا يستعمل
+         * الحدة/التمويه، فمقاطع بنفس الدرجة وحدة مختلفة كانت
+         * تولّد جدولاً مكرراً لكل قيمة حدة.
+         */
+        fun colorSignature(): String = sigOf(listOf(
+            brightness, contrast, saturation, temperature, tint, shadows,
+            highlights, fade, hueDeg, shadowR, shadowG, shadowB,
+            highlightR, highlightG, highlightB
+        ))
     }
 
     fun effective(grade: ColorGrade?): Effective {
@@ -1088,7 +1102,7 @@ object ColorMath {
             if (eff.isColorIdentity) {
                 null
             } else {
-                val signature = eff.signature()
+                val signature = eff.colorSignature()
                 if (signature in bySignature) {
                     bySignature[signature]
                 } else {

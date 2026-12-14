@@ -9,7 +9,7 @@ import android.view.View
 /**
  * طبقة الترجمة فوق المعاينة (2.2، فوق النص كما في التصدير):
  * السطور النشطة عند رأس التشغيل مرسومة بـ[SubtitleRenderer]
- * نفسه وحارات المتداخلة من [SubtitleMath.lanes]. أثناء فتح
+ * نفسه على حارة واحدة بلا تكديس. أثناء فتح
  * لوحة الترجمة يظهر السطر المحدد خارج زمنه شبحاً خفيفاً
  * حتى يرى المستخدم النمط وهو يعدّله. بلا لمس: اللمس يصل
  * لطبقتي النص والتراكب تحتها.
@@ -71,37 +71,6 @@ class SubtitlePreviewView @JvmOverloads constructor(
             )
             drawSelection(canvas, cue, style, rect, 0, 0f)
         }
-    }
-
-    /**
-     * إزاحة تكديس فوق الحارات الأدنى بارتفاعات صناديقها
-     * الفعلية (نفس حساب التصدير): سطر قصير فوق سطر بثلاثة
-     * أسطر لا يغطيه.
-     */
-    private fun offsetFor(
-        cue: SubtitleCue, project: StudioProject,
-        style: SubtitleStyle, rect: TextMath.FitRect,
-        lanes: Map<String, Int>
-    ): Float {
-        if ((lanes[cue.id] ?: 0) <= 0) return 0f
-        val fontSizePx = style.sizeFrac * rect.height
-        val heights = mutableMapOf<String, Float>()
-        for (other in project.subtitleCues) {
-            if (other.id == cue.id || other.text.isBlank()) continue
-            if ((lanes[other.id] ?: Int.MAX_VALUE) >=
-                (lanes[cue.id] ?: 0)
-            ) continue
-            if (other.startMs >= cue.endMs ||
-                cue.startMs >= other.endMs
-            ) continue
-            heights[other.id] = SubtitleRenderer.measure(
-                context, other, style, fontSizePx, rect.width
-            ).height
-        }
-        return SubtitleMath.stackedOffset(
-            cue, project.subtitleCues, lanes, heights,
-            rect.height * 0.012f
-        )
     }
 
     private fun drawSelection(

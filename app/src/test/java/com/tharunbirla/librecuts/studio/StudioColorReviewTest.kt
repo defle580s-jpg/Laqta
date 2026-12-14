@@ -124,6 +124,15 @@ class StudioColorReviewTest {
             // مكررات ناجحة تتشارك ملفاً واحداً
             val shared = ColorMath.writeLuts(listOf(mono, mono), File(dir, "ok"))
             assertEquals(shared[0], shared[1])
+            // نفس الدرجة اللونية بحدة/تمويه مختلفين: جدول واحد
+            // (cubeText لا يستعملهما) رغم اختلاف البصمة الكاملة
+            val sharp = mono.copy(sharpness = 0.9f, blur = 0.5f)
+            assertTrue(mono.signature() != sharp.signature())
+            val colorShared = ColorMath.writeLuts(
+                listOf(mono, sharp), File(dir, "color")
+            )
+            assertNotNull(colorShared[0])
+            assertEquals(colorShared[0], colorShared[1])
         } finally {
             dir.deleteRecursively()
         }

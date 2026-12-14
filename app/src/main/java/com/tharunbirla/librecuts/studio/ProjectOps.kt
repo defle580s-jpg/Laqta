@@ -70,8 +70,13 @@ object ProjectOps {
     }
 
     /**
-     * حذف جزء [fromMs]..[toMs] (خط زمني) من كتلة: تقسيم عند الحدين ثم حذف الوسط،
-     * والجزء الأيمن يلتصق بمكان بداية الحذف (إغلاق الفجوة داخل الكتلة نفسها).
+     * حذف جزء [fromMs]..[toMs] (خط زمني) من كتلة وإغلاق الفجوة
+     * داخلها: تُحسب القطعتان الباقيتان مباشرة قبل أي تعديل، لا
+     * بتقسيمين متتاليين — حذف 100ms كان ينجح تقسيمه الأول ويفشل
+     * الثاني (قطعة وسطى دون حدّ التقسيم 200ms) فيبقى المحذوف
+     * متداخلاً مع إبلاغ نجاح. بقايا أقصر من حدّ التقسيم تبقى كما
+     * هي (حذف دقيق من حافة لا يبتلع ما قبل التحديد ولا ما بعده).
+     * الكي فريم/البيتات/التلاشي توزع كما في [splitAudio] عند كل قطع.
      */
     fun deleteAudioRange(
         project: StudioProject, clipId: String, fromMs: Long, toMs: Long
@@ -81,26 +86,73 @@ object ProjectOps {
         val from = max(fromMs, clip.startMs)
         val to = minOf(toMs, clip.endMs)
         if (to - from < 50L) return false
-        if (from <= clip.startMs + MIN_CLIP_MS && to >= clip.endMs - MIN_CLIP_MS) {
-            project.audioClips.remove(clip)
-            return true
+        val leftLen = from - clip.startMs
+        val rightOffset = to - clip.startMs
+        val rightLen = clip.durationMs - rightOffset
+        // قطعتان باقيتان تحتاجان خانة إضافية: بلا حجزها كان
+        // التطبيع يُسقط كتلة أخرى عند الامتلاء
+        if (leftLen > 0L && rightLen > 0L &&
+            project.audioClips.size >= StudioProject.MAX_AUDIO_CLIPS
+        ) return false
+
+        // كل القيم من الحالة الأصلية قبل أي تعديل
+        val levelAtFrom = AudioMath.keyframeVolume(
+            clip.keyframes, leftLen, clip.volume
+        )
+        val levelAtTo = AudioMath.keyframeVolume(
+            clip.keyframes, rightOffset, clip.volume
+        )
+        val hasKeyframes = clip.keyframes.isNotEmpty()
+        val leftKeyframes = clip.keyframes
+            .filter { it.offsetMs < leftLen }
+            .map { it.copy() }.toMutableList()
+        if (hasKeyframes && leftLen > 0L) {
+            leftKeyframes += VolumeKeyframe(leftLen, levelAtFrom)
         }
-        val cutLeft = from > clip.startMs + MIN_CLIP_MS
-        val cutRight = to < clip.endMs - MIN_CLIP_MS
-        var right: AudioClip? = null
-        if (cutRight) right = splitAudio(project, clipId, to)
-        if (cutLeft) {
-            val mid = splitAudio(project, clipId, from)
-            if (mid != null) project.audioClips.remove(mid)
-            right?.startMs = from
-        } else {
-            // الحذف من بداية الكتلة: احذف الأيسر وألصق الأيمن بالبداية
-            if (right != null) {
-                right.startMs = clip.startMs
+        val rightKeyframes = clip.keyframes
+            .filter { it.offsetMs > rightOffset }
+            .map { VolumeKeyframe(it.offsetMs - rightOffset, it.volume) }
+            .toMutableList()
+        if (hasKeyframes && rightLen > 0L) {
+            rightKeyframes.add(0, VolumeKeyframe(0L, levelAtTo))
+        }
+        val leftBeats = clip.beatsMs.filter { it < leftLen }.toMutableList()
+        val rightBeats = clip.beatsMs.filter { it > rightOffset }
+            .map { it - rightOffset }.toMutableList()
+
+        when {
+            leftLen <= 0L && rightLen <= 0L -> {
                 project.audioClips.remove(clip)
-            } else {
-                // لا يمين (الحذف حتى النهاية تقريباً) والبداية محذوفة = حذف الكل
-                project.audioClips.remove(clip)
+            }
+            rightLen <= 0L -> {
+                // باقٍ أيسر فقط في مكانه بهويته
+                clip.trimEndMs = clip.trimStartMs + leftLen
+                clip.fadeOutMs = 0L
+                clip.keyframes = leftKeyframes
+                clip.beatsMs = leftBeats
+            }
+            leftLen <= 0L -> {
+                // باقٍ أيمن فقط يلتصق ببداية الكتلة الأصلية
+                clip.trimStartMs += rightOffset
+                clip.fadeInMs = 0L
+                clip.keyframes = rightKeyframes
+                clip.beatsMs = rightBeats
+            }
+            else -> {
+                val right = clip.copy(
+                    id = newId(),
+                    startMs = clip.startMs + leftLen,
+                    trimStartMs = clip.trimStartMs + rightOffset,
+                    fadeInMs = 0L,
+                    keyframes = rightKeyframes,
+                    beatsMs = rightBeats
+                )
+                clip.trimEndMs = clip.trimStartMs + leftLen
+                clip.fadeOutMs = 0L
+                clip.keyframes = leftKeyframes
+                clip.beatsMs = leftBeats
+                val idx = project.audioClips.indexOf(clip)
+                project.audioClips.add(idx + 1, right)
             }
         }
         project.normalize()
@@ -118,7 +170,13 @@ object ProjectOps {
         // أقصى امتداد يساراً/يميناً بحسب المصدر المتاح
         val minStart = clip.startMs - clip.trimStartMs
         val maxEnd = clip.endMs + (clip.sourceDurationMs - sourceEnd)
-        var start = newStartMs.coerceIn(max(0L, minStart), clip.endMs - MIN_CLIP_MS)
+        val minAllowedStart = max(0L, minStart)
+        val maxAllowedStart = clip.endMs - MIN_CLIP_MS
+        // كتلة أقصر من MIN_CLIP_MS بلا مجال بداية صالح: coerceIn
+        // بمدى فارغ كان يرمي IllegalArgumentException من معالج
+        // لمس حواف القص فينهار التطبيق. تبقى الكتلة كما هي
+        if (maxAllowedStart < minAllowedStart) return false
+        var start = newStartMs.coerceIn(minAllowedStart, maxAllowedStart)
         var end = newEndMs.coerceIn(start + MIN_CLIP_MS, max(maxEnd, start + MIN_CLIP_MS))
         if (end - start < MIN_CLIP_MS) return false
         val deltaStart = start - clip.startMs

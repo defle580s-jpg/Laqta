@@ -18,7 +18,7 @@
     <string name="str_low_quality_fastest">低画质（最快）</string>
     <string name="str_smallest_file_size_fastest_exp">文件体积最小，导出速度最快</string>
     <string name="str_export_location">导出位置</string>
-    <string name="str_downloads_librecuts">下载/LibreCuts</string>
+    <string name="str_downloads_librecuts">下载/Laqta</string>
     <string name="str_preview">预览</string>
     <string name="str_timeline_empty">时间线为空</string>
     <string name="str_import_video">Import Video</string>
@@ -81,7 +81,7 @@
     <string name="str_settings">设置</string>
     <string name="str_general">常规</string>
     <string name="str_export_folder">导出文件夹</string>
-    <string name="str_default_movies_librecuts">默认（影片/LibreCuts）</string>
+    <string name="str_default_movies_librecuts">默认（影片/Laqta）</string>
     <string name="str_check_for_updates">检查更新</string>
     <string name="str_manually_check_for_the_latest">手动检查最新版本</string>
     <string name="str_v1_0_beta4">v1.0-beta5</string>
@@ -150,8 +150,8 @@
     <string name="str_video_export_folder">视频导出文件夹</string>
     <string name="str_audio_export_folder">音频导出文件夹</string>
     <string name="str_snapshot_export_folder">快照导出文件夹</string>
-    <string name="str_default_music_librecuts">默认（音乐/LibreCuts）</string>
-    <string name="str_default_pictures_librecuts">默认（图片/LibreCuts）</string>
+    <string name="str_default_music_librecuts">默认（音乐/Laqta）</string>
+    <string name="str_default_pictures_librecuts">默认（图片/Laqta）</string>
     <string name="str_app_language">应用语言</string>
     <string name="str_system_default">系统默认</string>
     <string name="str_opacity">不透明度</string>
@@ -176,4 +176,9 @@
     <string name="str_haptic_enabled_desc">已启用（应用内振动已开启）</string>
     <string name="str_haptic_disabled_desc">已禁用（应用内振动已关闭）</string>
     <string name="str_0_00_0_00">0:00 / 0:00</string>
+    <string name="error_code_value">错误代码：%1$s</string>
+    <string name="error_app_version_value">应用版本：%1$s</string>
+    <string name="error_device_value">设备：%1$s %2$s</string>
+    <string name="error_android_version_value">Android 版本：%1$s（API %2$d）</string>
+    <string name="error_no_log">无可用日志</string>
 </resources>
