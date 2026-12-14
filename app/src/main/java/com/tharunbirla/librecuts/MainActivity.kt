@@ -63,6 +63,32 @@ internal object DurableMediaAccess {
                     ?.let { it in grantedPermissions } == true)
 }
 
+/**
+ * مطالبة فتح مشاركة معلّقة مرة واحدة (ج4): التصنيف في
+ * خيط، وإعادة إنشاء الشاشة أثناءه كانت تُسقط النتيجة
+ * (isDestroyed) فتضيع مشاركة فيديوين بلا فتح. المشاركة
+ * تُحفظ في حالة الشاشة وتستأنفها النسخة الجديدة، وهذه
+ * المطالبة تمنع فتحين إن أكملت النسختان التصنيف معاً:
+ * أول مطالبة تفوز والباقي يُسكت.
+ */
+internal object PendingShareClaim {
+    private var nextId = 0L
+    private val claimed = mutableSetOf<Long>()
+
+    @Synchronized fun newId(): Long = ++nextId
+
+    /** true لأول مطالبة فقط بهذا المعرف. */
+    @Synchronized fun claim(id: Long): Boolean = claimed.add(id)
+
+    @Synchronized fun isClaimed(id: Long): Boolean = id in claimed
+
+    // معرف مستأنف بعد موت عملية: العدّاد يبدأ من صفر
+    // فيُرفع فوقه حتى لا تصطدم مشاركة جديدة بمعرفه
+    @Synchronized fun reserve(id: Long) {
+        if (id > nextId) nextId = id
+    }
+}
+
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
@@ -88,6 +114,12 @@ class MainActivity : AppCompatActivity() {
     // قائمة اللغات تُبنى مرة لكل لغة واجهة (5.6): فتح الحوار
     // كان يعيد قراءة إعداد locales وتحليل XML كل مرة
     private var cachedLanguages: Pair<String, List<LanguageItem>>? = null
+    // مشاركة قيد التصنيف (ج4): تُحفظ في onSaveInstanceState
+    // فتستأنفها النسخة الجديدة بعد إعادة إنشاء، وتُصفَّر
+    // عند مطالبتها/توجيهها فلا تُفتح مرتين
+    private var pendingShareId = 0L
+    private var pendingShareUris: List<Uri> = emptyList()
+    private var pendingShareType: String? = null
 
     /**
      * إطلاق شاشة مرة واحدة حتى العودة (onResume يحرّر
@@ -328,6 +360,7 @@ class MainActivity : AppCompatActivity() {
         // إعادة الإنشاء (تدوير/وضع ليلي/قتل عملية) كانت تعيد
         // فتح المحرر نفسه فوق المستخدم كل مرة لأن intent باقٍ.
         if (savedInstanceState == null) handleIntent(intent)
+        else resumePendingShare(savedInstanceState)
         // ورقة منتقي نجت من إعادة الإنشاء: مستمعاها كانا
         // لامدا في النسخة القديمة فيضيعان، ونقر عنصر يغلق
         // الورقة بصمت بلا فتح شيء (6.2) — يُعاد ربطهما
@@ -931,6 +964,36 @@ class MainActivity : AppCompatActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putInt("current_tab", currentTab)
+        // مشاركة لم تُوجَّه بعد (ج4): حفظها هنا وحده يجعل
+        // إعادة الإنشاء أثناء التصنيف تستأنفها بدل إسقاطها.
+        // بعد التوجيه تُصفَّر فلا يبقى ما يُعاد فتحه
+        if (pendingShareUris.isNotEmpty() &&
+            !PendingShareClaim.isClaimed(pendingShareId)
+        ) {
+            outState.putLong(KEY_SHARE_ID, pendingShareId)
+            outState.putStringArrayList(
+                KEY_SHARE_URIS,
+                ArrayList(pendingShareUris.map { it.toString() })
+            )
+            outState.putString(KEY_SHARE_TYPE, pendingShareType)
+        }
+    }
+
+    /**
+     * استئناف مشاركة علّقها تصنيف نسخة سابقة (ج4): تُعاد
+     * تصنيفاً من جديد في هذه النسخة، والمطالبة تضمن فتحاً
+     * واحداً ولو أكمل خيط النسخة القديمة أيضاً.
+     */
+    private fun resumePendingShare(state: Bundle) {
+        val uris = state.getStringArrayList(KEY_SHARE_URIS)
+            ?.mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
+            ?.filter { it.scheme == "content" }
+            .orEmpty()
+        if (uris.isEmpty()) return
+        val id = state.getLong(KEY_SHARE_ID, 0L)
+        if (id == 0L || PendingShareClaim.isClaimed(id)) return
+        PendingShareClaim.reserve(id)
+        classifyShare(id, uris, state.getString(KEY_SHARE_TYPE))
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -982,14 +1045,28 @@ class MainActivity : AppCompatActivity() {
         // يُستهلك intent مرة واحدة (5.0) فلا يعيد فتح المحرر
         // عند أي إعادة إنشاء لاحقة للرئيسية
         setIntent(Intent())
-        val uris = uriSet.toList()
-        val declaredType = intent.type
+        classifyShare(
+            PendingShareClaim.newId(), uriSet.toList(), intent.type
+        )
+    }
+
+    /**
+     * تصنيف مشاركة في خلفية ثم توجيهها مرة واحدة (ج3/ج4).
+     * تُسجَّل معلّقة قبل بدء الخيط فتلتقطها حالة الشاشة
+     * عند إعادة إنشاء، وإن انتهت الشاشة فعلاً (finishing)
+     * أثناء التصنيف لا يُفتح شيء بعدها ولا تُستأنف.
+     */
+    private fun classifyShare(
+        shareId: Long, uris: List<Uri>, declaredType: String?
+    ) {
+        pendingShareId = shareId
+        // سقف الفحص نفسه: حفظ آلاف الروابط في الحالة بلا
+        // فائدة، والزائد عن الفحص يُعلن قصّه كالمعتاد
+        pendingShareUris = uris.take(
+            com.tharunbirla.librecuts.utils.ShareRouting.MAX_SCANNED + 1
+        )
+        pendingShareType = declaredType
         val routing = com.tharunbirla.librecuts.utils.ShareRouting
-        // حلّ نوع كل عنصر IPC عند مزوّد اختاره المرسل (ج3):
-        // كان متزامناً على الخيط الرئيسي فمزوّد بطيء يجمّد
-        // الفتح، وسقف الفحص يحدّ العدد لا زمن الاستعلام
-        // الواحد. التصنيف في خلفية والتوجيه يعود للرئيسي؛
-        // إن انتهت الشاشة أثناءه لا يُفتح شيء بعدها
         Thread({
             // فحص محدود (6.8): يتوقف بعد تجاوز سقف القبول
             // أو حد الفحص بدل فحص مشاركة ضخمة كلها
@@ -1007,7 +1084,18 @@ class MainActivity : AppCompatActivity() {
             }
             val truncatedScan = scanned < uris.size
             runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
+                // انتهاء فعلي يكتم الفتح (ج4)؛ إعادة إنشاء
+                // وحدها لا تكتمه: النسخة الجديدة تستأنف من
+                // الحالة المحفوظة، والمطالبة تمنع الفتحين
+                if (isFinishing) return@runOnUiThread
+                if (isDestroyed) return@runOnUiThread
+                if (!PendingShareClaim.claim(shareId)) {
+                    return@runOnUiThread
+                }
+                if (pendingShareId == shareId) {
+                    pendingShareUris = emptyList()
+                    pendingShareType = null
+                }
                 routeSharedMedia(typed, truncatedScan)
             }
         }, "laqta-share-classify").start()
@@ -1045,6 +1133,12 @@ class MainActivity : AppCompatActivity() {
                 navigateToEditingScreen(shared)
             }
         }
+    }
+
+    private companion object {
+        const val KEY_SHARE_ID = "pending_share_id"
+        const val KEY_SHARE_URIS = "pending_share_uris"
+        const val KEY_SHARE_TYPE = "pending_share_type"
     }
 
     private fun showToast(message: String) {

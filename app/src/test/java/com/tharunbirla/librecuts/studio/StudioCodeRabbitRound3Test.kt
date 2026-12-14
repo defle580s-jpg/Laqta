@@ -103,7 +103,8 @@ class StudioCodeRabbitRound3Test {
         val typeAt = text.indexOf("contentResolver.getType")
         val uiAt = text.indexOf("runOnUiThread", threadAt)
         assertTrue(threadAt >= 0 && typeAt > threadAt && uiAt > typeAt)
-        assertTrue(text.contains("isFinishing || isDestroyed"))
+        assertTrue(text.contains("if (isFinishing) return@runOnUiThread"))
+        assertTrue(text.contains("if (isDestroyed) return@runOnUiThread"))
         // لا إعفاء سلطة/بادئة حزمة، ولا ClipData يستعلم المزوّد
         assertFalse(text.contains("authority == \"media\" ||"))
         assertFalse(text.contains("startsWith(packageName)"))
@@ -142,10 +143,10 @@ class StudioCodeRabbitRound3Test {
         val deleteBody = text.substringAfter("fun delete(context: Context")
             .substringBefore("private fun draftReferencedNames")
         // علامة معلّقة (0) قبل إزالة الفهرس، وختم المهلة بعدها
-        val pendingAt = deleteBody.indexOf("deleted[file.name] = 0L")
+        val pendingAt = deleteBody.indexOf("deleted[file.name] = DeletedRecovery.PENDING")
         val indexAt = deleteBody.indexOf("writeIndex(d, entries)", pendingAt)
         val graceAt = deleteBody.indexOf(
-            "deleted[file.name] = System.currentTimeMillis()"
+            "deleted[file.name] = now"
         )
         assertTrue(pendingAt >= 0 && indexAt > pendingAt && graceAt > indexAt)
         // أثناء الفهرسة: لا ختم مهلة ولا أهلية تنظيف

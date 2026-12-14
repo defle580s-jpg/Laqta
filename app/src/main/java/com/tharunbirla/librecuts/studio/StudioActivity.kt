@@ -486,6 +486,17 @@ class StudioActivity :
     // والتعديلات أثناء الحفظ تُعاد لقطتها قبل التبديل
     private var switchSaveInFlight = false
     private var pendingSwitch: (() -> Unit)? = null
+    // وجهة مسودة معلقة تُعاد قراءتها بالمعرّف لحظة التبديل
+    // فلا يُحيي حذفٌ أثناء الحفظ مسودة محذوفة (ج4)، والمغادر
+    // ولقطته الملتزمة فعلاً لتتبع تعديل أثناء الانتظار
+    private var pendingSwitchDraftId: String? = null
+    private var pendingSwitchDraftInstall:
+        ((StudioProject) -> Unit)? = null
+    private var switchOutgoingId: String? = null
+    private var committedSwitchJson: String? = null
+    // جيل الانتظار: ردّ حفظ/قراءة من انتظار ملغي لا
+    // يتداخل مع تبديل جديد بدأ بعد إيقاف/استئناف
+    private var switchGeneration = 0
     // أخذة تسجيل فشل تسجيلها بالمكتبة: ملفها ومعلومات إعادة
     // محاولتها محفوظة على القرص مستقلة عن أي حوار (ج3)
     private data class PendingTake(
@@ -775,6 +786,8 @@ class StudioActivity :
         // الحفظ بدل سباق تبديلين على لقطة قديمة (ج3)
         if (switchSaveInFlight) {
             pendingSwitch = onSaved
+            pendingSwitchDraftId = null
+            pendingSwitchDraftInstall = null
             return
         }
         if (!::project.isInitialized ||
@@ -793,74 +806,213 @@ class StudioActivity :
             return
         }
         switchSaveInFlight = true
+        switchGeneration++
         pendingSwitch = onSaved
+        pendingSwitchDraftId = null
+        pendingSwitchDraftInstall = null
+        switchOutgoingId = project.id
+        committedSwitchJson = null
         attemptSaveCurrentThen()
     }
 
     /**
-     * محاولة حفظ واحدة للتبديل المنتظر: نجاح الكتابة وحده لا
-     * يكفي — إن عُدّل المشروع المغادر أثناءها (أو معاملة سحب
-     * مفتوحة) تُحفظ أحدث لقطة ويُعاد التحقق، فلا يُستبدل
-     * المشروع الحي بلقطة أقدم وتضيع تعديلات قُبلت قبل التبديل.
-     * تبدّل المشروع/حُذف بمسار آخر أثناء الحفظ يلغي الانتظار.
+     * تبديل لمسودة محفوظة: كـ[saveCurrentThen] لكن الوجهة لا
+     * تُركَّب من لقطة القائمة؛ تُعاد قراءتها بالمعرّف بعد التزام
+     * حفظ المغادر، فإن حُذفت أثناء الانتظار توقف التبديل وبقيت
+     * محذوفة بدل إحيائها بحفظ جديد (ج4). حتى المغادر الفارغ
+     * يمرّ بالتحقق نفسه.
+     */
+    private fun saveCurrentThenDraft(
+        draftId: String, install: (StudioProject) -> Unit
+    ) {
+        if (switchSaveInFlight) {
+            pendingSwitch = null
+            pendingSwitchDraftId = draftId
+            pendingSwitchDraftInstall = install
+            return
+        }
+        if (!::project.isInitialized) return
+        switchSaveInFlight = true
+        switchGeneration++
+        pendingSwitch = null
+        pendingSwitchDraftId = draftId
+        pendingSwitchDraftInstall = install
+        switchOutgoingId = project.id
+        committedSwitchJson = null
+        attemptSaveCurrentThen()
+    }
+
+    private fun cancelSwitchState() {
+        switchGeneration++
+        switchSaveInFlight = false
+        pendingSwitch = null
+        pendingSwitchDraftId = null
+        pendingSwitchDraftInstall = null
+        switchOutgoingId = null
+        committedSwitchJson = null
+    }
+
+    /**
+     * محاولة حفظ واحدة للتبديل المنتظر: الكتابة مسلسلة على
+     * خيط الحفظ الواحد خلف أي حفظ تلقائي سابق، والحفظ الوسيط
+     * للمغادر محظور أثناء الانتظار (انظر saveDraftNow) فلا
+     * تحجز مراجعة أعلى تجعل الحفظ الأخير يُتخطى بنجاح كاذب
+     * وتبقى نسخة وسيطة على القرص (ج4). نجاح الكتابة وحده لا
+     * يكفي — إن عُدّل المغادر أثناءها (أو معاملة سحب مفتوحة)
+     * تُحفظ أحدث لقطة ويُعاد التحقق، ولا يمرّ التبديل إلا
+     * واللقطة الحالية هي الملتزمة فعلاً. فشل كتابة حقيقي
+     * يحظر التبديل. تبدّل المشروع/حُذف بمسار آخر يلغي الانتظار.
      */
     private fun attemptSaveCurrentThen(finalPass: Boolean = false) {
         if (!switchSaveInFlight || isDestroyed) return
-        if (project.id == deletedProjectId) {
-            switchSaveInFlight = false
-            pendingSwitch = null
+        if (project.id == deletedProjectId ||
+            project.id != switchOutgoingId
+        ) {
+            cancelSwitchState()
             return
         }
         saveRunnable?.let { handler.removeCallbacks(it) }
+        val empty = project.clips.isEmpty() &&
+            project.audioClips.isEmpty() &&
+            project.textItems.isEmpty() &&
+            project.overlayItems.isEmpty() &&
+            project.subtitleCues.isEmpty()
+        if (empty && !DraftStore.exists(this, project.id)) {
+            // لا شيء يُلتزم عنه، لكن تعديلاً أثناء إعادة قراءة
+            // الوجهة يجب أن يُكتشف بمقارنة هذه اللقطة
+            committedSwitchJson = DraftStore.toJson(project)
+            finishSwitch()
+            return
+        }
         val snapshotJson = DraftStore.toJson(project)
         val snapshotId = project.id
+        val generation = switchGeneration
         val snapshotRevision = DraftStore.claimRevision(snapshotId)
-        lifecycleScope.launch(Dispatchers.IO) {
+        // نطاق مستقل على خيط الحفظ: إلغاء دورة الحياة كان
+        // يلغي الكتابة الملتزمة عند إعادة الإنشاء
+        kotlinx.coroutines.CoroutineScope(saveDispatcher).launch {
             val ok = DraftStore.saveJson(
                 this@StudioActivity, snapshotId, snapshotJson,
                 snapshotRevision
             )
-            withContext(Dispatchers.Main) {
-                if (!switchSaveInFlight) return@withContext
+            handler.post {
+                if (!switchSaveInFlight || isDestroyed ||
+                    generation != switchGeneration
+                ) {
+                    return@post
+                }
+                if (isFinishing) {
+                    cancelSwitchState()
+                    return@post
+                }
                 if (!ok) {
-                    switchSaveInFlight = false
-                    pendingSwitch = null
+                    val outgoing = switchOutgoingId
+                    cancelSwitchState()
                     toast(
                         "تعذّر حفظ المسودة الحالية — لم يُبدَّل " +
                             "المشروع حتى لا تضيع تعديلاتك، حاول مجدداً"
                     )
-                    return@withContext
+                    // تعديلات أثناء الانتظار كانت محظورة عن
+                    // الحفظ التلقائي: احفظها الآن بعد رفع الحظر
+                    if (project.id == outgoing) saveDraftNow()
+                    return@post
                 }
                 if (project.id != snapshotId ||
                     project.id == deletedProjectId
                 ) {
-                    switchSaveInFlight = false
-                    pendingSwitch = null
-                    return@withContext
+                    cancelSwitchState()
+                    return@post
                 }
                 if (transactionStartJson != null) {
                     // سحب جارٍ: انتظر استقراره ثم احفظ نتيجته
                     handler.postDelayed(
-                        { attemptSaveCurrentThen(finalPass) }, 150L
+                        {
+                            if (generation ==
+                                switchGeneration
+                            ) {
+                                attemptSaveCurrentThen(finalPass)
+                            }
+                        }, 150L
                     )
-                    return@withContext
+                    return@post
                 }
                 if (DraftStore.toJson(project) != snapshotJson) {
                     attemptSaveCurrentThen()
-                    return@withContext
+                    return@post
                 }
+                committedSwitchJson = snapshotJson
                 if (!finalPass) {
-                    // حفظ أخير بمراجعة جديدة: حفظ تلقائي
-                    // وسيط قد كتب تعديلاً ثم تراجع عنه
-                    // المستخدم فعاد JSON للقطة، وبدون هذا
-                    // يبقى الوسيط على القرص عند إعادة الفتح
+                    // حفظ أخير بمراجعة جديدة يثبّت اللقطة
+                    // الحالية فوق أي وسيط سابق للانتظار
                     attemptSaveCurrentThen(finalPass = true)
+                    return@post
+                }
+                finishSwitch()
+            }
+        }
+    }
+
+    /**
+     * إتمام التبديل بعد التزام لقطة المغادر: وجهة عادية
+     * تُركَّب فوراً، ووجهة مسودة تُعاد قراءتها بالمعرّف الآن
+     * (ج4) — غيابها/حذفها يوقف التبديل فلا تُحيا، وتعديل
+     * المغادر أثناء القراءة يعيد الحفظ والتحقق من جديد،
+     * ووجهة منافسة حلّت محلها أثناء القراءة تُخدم بدلها.
+     */
+    private fun finishSwitch() {
+        val draftId = pendingSwitchDraftId
+        val install = pendingSwitchDraftInstall
+        if (draftId == null || install == null) {
+            val onSaved = pendingSwitch
+            cancelSwitchState()
+            saveRunnable?.let { handler.removeCallbacks(it) }
+            onSaved?.invoke()
+            return
+        }
+        val generation = switchGeneration
+        lifecycleScope.launch(Dispatchers.IO) {
+            val loaded = try {
+                DraftStore.load(this@StudioActivity, draftId)
+            } catch (e: Exception) {
+                null
+            }
+            withContext(Dispatchers.Main) {
+                if (!switchSaveInFlight || isDestroyed ||
+                    generation != switchGeneration
+                ) {
                     return@withContext
                 }
-                val onSaved = pendingSwitch
-                pendingSwitch = null
-                switchSaveInFlight = false
-                onSaved?.invoke()
+                if (project.id != switchOutgoingId ||
+                    project.id == deletedProjectId
+                ) {
+                    cancelSwitchState()
+                    return@withContext
+                }
+                if (pendingSwitchDraftId != draftId ||
+                    pendingSwitchDraftInstall !== install ||
+                    transactionStartJson != null ||
+                    DraftStore.toJson(project) !=
+                    committedSwitchJson
+                ) {
+                    attemptSaveCurrentThen()
+                    return@withContext
+                }
+                if (loaded == null || loaded.id != draftId ||
+                    draftId == deletingDraftId ||
+                    draftId == deletedProjectId
+                ) {
+                    val outgoing = switchOutgoingId
+                    cancelSwitchState()
+                    toast(
+                        "حُذفت هذه المسودة أثناء الحفظ — " +
+                            "لم يُبدَّل المشروع وبقيت محذوفة"
+                    )
+                    if (project.id == outgoing) saveDraftNow()
+                    return@withContext
+                }
+                cancelSwitchState()
+                saveRunnable?.let { handler.removeCallbacks(it) }
+                install(loaded)
             }
         }
     }
@@ -3814,6 +3966,14 @@ class StudioActivity :
         // الحالية قيد الحذف: كتم حفظ دورة الحياة عنها حتى
         // يُركَّب البديل (CodeRabbit ج2)
         if (project.id == deletedProjectId) return
+        // تبديل منتظر حفظ المغادر (ج4): حفظ وسيط هنا يحجز
+        // مراجعة أعلى من الحفظ الأخير فيُتخطى الأخير بنجاح
+        // كاذب وتبقى نسخة وسيطة (تعديل ثم تراجع) على القرص.
+        // حلقة التبديل تلتقط أحدث لقطة وتعيد حتى تلتزم،
+        // وفشلها/إلغاؤها يعيد الحفظ. المغادرة النهائية مستثناة
+        if (switchSaveInFlight &&
+            project.id == switchOutgoingId && !isFinishing
+        ) return
         // مشروع فارغ جديد لا يُحفظ، لكن حذف آخر مقطع من مسودة
         // محفوظة يجب أن يُحفظ وإلا بُعث المقطع عند إعادة الفتح
         if (project.clips.isEmpty() && project.audioClips.isEmpty() &&
@@ -4963,38 +5123,108 @@ class StudioActivity :
     private fun pendingTakeMeta(take: PendingTake): File =
         File(pendingTakesDir(), "${take.id}.meta")
 
-    /** نسخ الأخذة وكتابة معلوماتها (IO). يعيد الأخذة الفعلية. */
-    private fun persistPendingTake(
-        take: PendingTake, sourceFile: File
-    ): PendingTake {
-        var actual = take
-        try {
+    /** نتيجة تثبيت أخذة: الأخذة الفعلية وهل هي قابلة
+     * للاسترداد فعلاً (نسخة + معلومات) أم لا (ج4). */
+    private data class PendingPersist(
+        val take: PendingTake, val durable: Boolean
+    )
+
+    /** كتابة معلومات الاسترداد ذرياً: مؤقت ثم rename فوق
+     * القديمة، فانقطاع أثناء إعادة المحاولة لا يترك
+     * معلومات مقطوعة/غير مكتشفة والقديمة تبقى حتى الالتزام. */
+    private fun writePendingTakeMeta(take: PendingTake): Boolean {
+        val meta = pendingTakeMeta(take)
+        val tmp = File(pendingTakesDir(), "${take.id}.meta.tmp")
+        return try {
             pendingTakesDir().mkdirs()
-            if (sourceFile.absolutePath != take.file.absolutePath) {
-                sourceFile.copyTo(take.file, overwrite = true)
-                sourceFile.delete()
+            tmp.writeText(
+                "durationMs=${take.durationMs}\n" +
+                    "atMs=${take.atMs}\n" +
+                    "replaceId=${take.replaceId.orEmpty()}\n" +
+                    "targetProjectId=${take.targetProjectId}\n" +
+                    "filePath=${take.file.absolutePath}\n"
+            )
+            if (tmp.renameTo(meta)) {
+                true
+            } else {
+                tmp.delete()
+                false
             }
         } catch (e: Exception) {
-            // نسخ فاشل: الملف الأصلي يبقى مرجع الأخذة حتى
-            // لا تضيع، ومعلوماته تُحفظ بمساره
+            try { tmp.delete() } catch (ignored: Exception) { }
+            false
+        }
+    }
+
+    /**
+     * نسخ الأخذة وكتابة معلوماتها (IO) بنتيجة صريحة (ج4):
+     * الأصل لا يُحذف إلا بعد نسخة كاملة (مؤقت + rename
+     * وتحقق طول) ومعلومات ملتزمة ذرياً تشير إليها، فلا
+     * نافذة يضيع فيها الصوت أو يبقى بلا معلومات مكتشفة.
+     * فشل النسخ يثبّت المعلومات على الأصل نفسه إن أمكن،
+     * وفشل المعلومات يعيد durable=false ليُبلَّغ المستخدم
+     * بدل وعد «لاحقاً» دائم كاذب.
+     */
+    private fun persistPendingTake(
+        take: PendingTake, sourceFile: File
+    ): PendingPersist {
+        val dest = File(pendingTakesDir(), "${take.id}.m4a")
+        var actual = take.copy(file = dest)
+        var copied = sourceFile.absolutePath ==
+            dest.absolutePath && dest.isFile &&
+            dest.length() > 0L
+        if (!copied && sourceFile.isFile &&
+            sourceFile.length() > 0L
+        ) {
+            val tmp = File(
+                pendingTakesDir(), "${take.id}.m4a.tmp"
+            )
+            copied = try {
+                pendingTakesDir().mkdirs()
+                sourceFile.copyTo(tmp, overwrite = true)
+                tmp.length() == sourceFile.length() &&
+                    tmp.renameTo(dest)
+            } catch (e: Exception) {
+                false
+            }
+            if (!copied) {
+                try { tmp.delete() } catch (e: Exception) { }
+            }
+        }
+        if (copied) {
+            if (writePendingTakeMeta(actual)) {
+                // النسخة والمعلومات قابلتان للاسترداد الآن
+                // فقط يُحذف الأصل الخارجي
+                if (sourceFile.absolutePath !=
+                    dest.absolutePath
+                ) {
+                    try { sourceFile.delete() }
+                    catch (e: Exception) { }
+                }
+                return PendingPersist(actual, durable = true)
+            }
+            // معلومات فاشلة: الأصل يبقى مرجع الأخذة ولا
+            // يُحذف، والنسخة بلا معلومات تُكتشف بمسح
+            // الصوت في readPendingTakes إن ضاع الأصل
             if (sourceFile.isFile) {
                 actual = take.copy(file = sourceFile)
             }
+            return PendingPersist(actual, durable = false)
         }
-        try {
-            pendingTakesDir().mkdirs()
-            pendingTakeMeta(actual).writeText(
-                "durationMs=${actual.durationMs}\n" +
-                    "atMs=${actual.atMs}\n" +
-                    "replaceId=${actual.replaceId.orEmpty()}\n" +
-                    "targetProjectId=${actual.targetProjectId}\n" +
-                    "filePath=${actual.file.absolutePath}\n"
+        // نسخ فاشل: ثبّت المعلومات على الأصل حتى لا تضيع
+        // الأخذة، وإعادة المحاولة تنسخها من جديد
+        if (sourceFile.isFile && sourceFile.length() > 0L) {
+            actual = take.copy(file = sourceFile)
+            return PendingPersist(
+                actual, durable = writePendingTakeMeta(actual)
             )
-        } catch (e: Exception) { }
-        return actual
+        }
+        return PendingPersist(actual, durable = false)
     }
 
-    /** الأخذات المعلقة المحفوظة، الأقدم أولاً. */
+    /** الأخذات المعلقة المحفوظة، الأقدم أولاً. صوت بلا
+     * معلومات (انقطاع قبل كتابتها) يُكتشف بمسح المجلد
+     * ويُعرض للاسترداد بدل بقائه يتيماً لا تراه الواجهة. */
     private fun readPendingTakes(): List<PendingTake> {
         val metas = try {
             pendingTakesDir().listFiles { f ->
@@ -5003,7 +5233,7 @@ class StudioActivity :
         } catch (e: Exception) {
             emptyList()
         }
-        return metas.mapNotNull { meta ->
+        val found = metas.mapNotNull { meta ->
             try {
                 val values = meta.readLines().mapNotNull { line ->
                     val eq = line.indexOf('=')
@@ -5034,11 +5264,57 @@ class StudioActivity :
                 null
             }
         }
+        val known = found.map { it.id }.toSet()
+        val orphans = try {
+            pendingTakesDir().listFiles { f ->
+                f.name.endsWith(".m4a")
+            }?.sortedBy { it.lastModified() }.orEmpty()
+        } catch (e: Exception) {
+            emptyList()
+        }.mapNotNull { audio ->
+            val id = audio.name.removeSuffix(".m4a")
+            if (id in known || !audio.isFile ||
+                audio.length() <= 0L ||
+                File(pendingTakesDir(), "$id.meta").exists()
+            ) {
+                null
+            } else {
+                // بلا معلومات: موضع/هدف مجهولان، لكن الصوت
+                // نفسه يُسترد للمكتبة بدل فقدانه
+                PendingTake(
+                    id = id, file = audio, durationMs = 0L,
+                    atMs = 0L, replaceId = null,
+                    targetProjectId = ""
+                )
+            }
+        }
+        return found + orphans
     }
 
     private fun clearPendingTake(take: PendingTake) {
-        try { pendingTakeMeta(take).delete() } catch (e: Exception) { }
-        try { take.file.delete() } catch (e: Exception) { }
+        // الصوت أولاً (بما فيه النسخة القانونية والمؤقتات):
+        // حذف المعلومات أولاً كان يترك صوتاً يتيماً عند
+        // الانقطاع، وبقاء المعلومات عند فشل حذف الصوت
+        // يبقيه مكتشفاً لحذف/استرداد لاحق
+        val canonical = File(
+            pendingTakesDir(), "${take.id}.m4a"
+        )
+        var audioGone = true
+        for (f in listOf(
+            take.file, canonical,
+            File(pendingTakesDir(), "${take.id}.m4a.tmp"),
+            File(pendingTakesDir(), "${take.id}.meta.tmp")
+        )) {
+            try {
+                if (f.exists() && !f.delete()) audioGone = false
+            } catch (e: Exception) {
+                audioGone = false
+            }
+        }
+        if (audioGone) {
+            try { pendingTakeMeta(take).delete() }
+            catch (e: Exception) { }
+        }
     }
 
     /** حذف صريح من المستخدم فقط، ثم عرض المعلقة التالية. */
@@ -5107,9 +5383,10 @@ class StudioActivity :
     ) {
         if (!pendingTakeInFlight.add(take.id)) return
         lifecycleScope.launch(Dispatchers.IO) {
-            val persisted = persistPendingTake(
+            val persistResult = persistPendingTake(
                 take, sourceFile ?: take.file
             )
+            val persisted = persistResult.take
             val pick = MusicLibraryStore.addFile(
                 this@StudioActivity, persisted.file,
                 "تعليق صوتي " + AudioMath.formatTime(persisted.atMs),
@@ -5119,19 +5396,30 @@ class StudioActivity :
             withContext(Dispatchers.Main) {
                 pendingTakeInFlight.remove(persisted.id)
                 if (pick == null) {
-                    // نشاط يغادر: الأخذة محفوظة وتُعرض عند
-                    // إعادة الإنشاء، لا حوار على نشاط ميت
+                    // نشاط يغادر: لا حوار على نشاط ميت؛ الأخذة
+                    // القابلة للاسترداد تُعرض عند إعادة الإنشاء
                     if (!isFinishing && !isDestroyed) {
                         pendingTakeDialogOpen = true
+                        // وعد «لاحقاً» فقط إن التزمت النسخة
+                        // والمعلومات فعلاً (ج4)، وإلا إبلاغ
+                        // صريح أن التأجيل قد يفقد التسجيل
+                        val durable = persistResult.durable
                         val dialog = AlertDialog.Builder(
                             this@StudioActivity
                         )
                             .setTitle("تعذّر حفظ التسجيل")
                             .setMessage(
-                                "التسجيل محفوظ على الجهاز ولم " +
-                                    "يُحذف — أعد المحاولة لإدخاله " +
-                                    "في «خاصتك»، أو أجّله فيبقى " +
-                                    "معلقاً لعرض لاحق"
+                                if (durable) {
+                                    "التسجيل محفوظ على الجهاز " +
+                                        "ولم يُحذف — أعد المحاولة " +
+                                        "لإدخاله في «خاصتك»، أو " +
+                                        "أجّله فيبقى معلقاً لعرض لاحق"
+                                } else {
+                                    "تعذّر تثبيت التسجيل بشكل " +
+                                        "قابل للاسترداد على الجهاز " +
+                                        "— أعد المحاولة الآن، " +
+                                        "فالتأجيل قد يفقده نهائياً"
+                                }
                             )
                             .setCancelable(false)
                             .setPositiveButton("إعادة المحاولة") { _, _ ->
@@ -5140,7 +5428,11 @@ class StudioActivity :
                             .setNegativeButton("حذف التسجيل") { _, _ ->
                                 discardPendingTake(persisted)
                             }
-                            .setNeutralButton("لاحقاً", null)
+                            .setNeutralButton(
+                                if (durable) "لاحقاً"
+                                else "لاحقاً (قد يُفقد)",
+                                null
+                            )
                             .create()
                         dialog.setOnDismissListener {
                             pendingTakeDialogOpen = false
@@ -5273,19 +5565,32 @@ class StudioActivity :
 
     private fun switchToProject(
         p: StudioProject, forceSave: Boolean,
+        draftId: String? = null,
         onSwitched: (() -> Unit)? = null
     ) {
-        // التبديل بعد نجاح حفظ الحالي فقط (CodeRabbit ج2):
-        // تحذير مع فتح القائمة لم يكن إقرار حفظ
-        saveCurrentThen {
-            project = p
-            if (deletedProjectId != p.id) deletedProjectId = null
+        // التبديل بعد التزام حفظ الحالي فقط (CodeRabbit ج2/ج4):
+        // تحذير مع فتح القائمة لم يكن إقرار حفظ، ووجهة مسودة
+        // تُعاد قراءتها بالمعرّف لحظة التبديل فلا تُحيا محذوفة
+        val install: (StudioProject) -> Unit = { loaded ->
+            project = loaded
+            if (deletedProjectId != loaded.id) {
+                deletedProjectId = null
+            }
             undoStack.clear(); redoStack.clear()
             selectedKind = "none"; selectedId = null
             closePanel()
             loadProjectIntoUi(0L)
-            if (forceSave) forceSaveProject(p) else saveDraftNow()
+            if (forceSave) {
+                forceSaveProject(loaded)
+            } else {
+                saveDraftNow()
+            }
             onSwitched?.invoke()
+        }
+        if (draftId != null) {
+            saveCurrentThenDraft(draftId, install)
+        } else {
+            saveCurrentThen { install(p) }
         }
     }
 
@@ -5307,6 +5612,13 @@ class StudioActivity :
             project.id == deletedProjectId
         ) {
             toast("جارٍ حذف مسودة — انتظر لحظة")
+            return
+        }
+        // تبديل منتظر (ج4): فتح القائمة أثناءه كان يتيح حذف
+        // الوجهة أو تسمية/نسخ المغادر بمراجعة تنافس الحفظ
+        // الأخير. الانتظار لحظة كتابة واحدة ثم تُفتح عادياً
+        if (switchSaveInFlight) {
+            toast("جارٍ حفظ المسودة الحالية للتبديل — انتظر لحظة")
             return
         }
         if (dialogOpen) return
@@ -5489,7 +5801,9 @@ class StudioActivity :
             toast("هذه مسودتك الحالية")
             return
         }
-        switchToProject(draft, forceSave = false) {
+        switchToProject(
+            draft, forceSave = false, draftId = draft.id
+        ) {
             toast("فُتحت مسودة «${draft.name}»")
         }
     }
@@ -6370,6 +6684,10 @@ class StudioActivity :
         ) {
             voiceRecordPanel.cancel()
         }
+        // مغادرة الواجهة أثناء انتظار تبديل: ألغِ الانتظار
+        // واحفظ أحدث لقطة بلا حظر، فلا تضيع تعديلات الانتظار
+        // إن أُعيد إنشاء النشاط قبل اكتمال الحفظ الأخير (ج4)
+        if (switchSaveInFlight) cancelSwitchState()
         saveDraftNow()
     }
 

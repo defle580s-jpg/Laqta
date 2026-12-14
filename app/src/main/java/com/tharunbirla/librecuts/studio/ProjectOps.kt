@@ -19,6 +19,13 @@ object ProjectOps {
     fun splitAudio(project: StudioProject, clipId: String, atMs: Long): AudioClip? {
         val clip = project.audioById(clipId) ?: return null
         if (clip.locked) return null
+        // سقف الصوت قبل أي تعديل (ج4): التقسيم عند الامتلاء
+        // كان يضيف ثم يُسقط normalize كتلة أخرى غير مرتبطة
+        // (الأخيرة زمنياً) ويُبلَّغ نجاح. الرفض null يصل
+        // المستدعي فيعلن فشلاً والمشروع كما هو
+        if (project.audioClips.size >= StudioProject.MAX_AUDIO_CLIPS) {
+            return null
+        }
         val offset = atMs - clip.startMs
         if (offset < MIN_CLIP_MS || offset > clip.durationMs - MIN_CLIP_MS) return null
 
@@ -57,6 +64,11 @@ object ProjectOps {
     fun duplicateAudio(project: StudioProject, clipId: String): AudioClip? {
         val clip = project.audioById(clipId) ?: return null
         if (clip.locked) return null
+        // كما التقسيم (ج4): رفض قبل التعديل عند الامتلاء بدل
+        // إضافة يُسقط normalize بسببها كتلة غير مرتبطة
+        if (project.audioClips.size >= StudioProject.MAX_AUDIO_CLIPS) {
+            return null
+        }
         val copy = clip.copy(
             id = newId(),
             startMs = clip.endMs,

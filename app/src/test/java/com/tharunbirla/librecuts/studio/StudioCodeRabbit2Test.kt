@@ -94,6 +94,10 @@ class StudioCodeRabbit2Test {
                     dir, id, "{\"v\":1}", queuedPreDelete
                 )
             )
+            // الحفظ القديم المتخطى لم يكتب فوق الأحدث (ج4)
+            assertEquals(
+                "{\"v\":2}", File(dir, "$id.json").readText()
+            )
         } finally {
             dir.deleteRecursively()
         }
@@ -119,6 +123,51 @@ class StudioCodeRabbit2Test {
         assertTrue(
             Regex("saveCurrentThen \\{").findAll(s).count() >= 2
         )
+    }
+
+    @Test fun switchSerializedAndDestinationReloaded() {
+        val s = studio
+        // الحفظ الأخير مسلسل على خيط الحفظ، والوسيط محظور،
+        // واللقطة الملتزمة متتبعة قبل أي تبديل (ج4)
+        assertTrue(
+            s.contains(
+                "kotlinx.coroutines.CoroutineScope(saveDispatcher)" +
+                    ".launch {\n            val ok = DraftStore.saveJson("
+            )
+        )
+        assertTrue(s.contains("project.id == switchOutgoingId && !isFinishing"))
+        assertTrue(s.contains("committedSwitchJson = snapshotJson"))
+        // الوجهة تُعاد قراءتها بالمعرّف عند التبديل وغيابها
+        // يوقف التبديل فلا تُحيا مسودة محذوفة
+        assertTrue(s.contains("saveCurrentThenDraft(draftId, install)"))
+        assertTrue(
+            s.contains(
+                "DraftStore.load(this@StudioActivity, draftId)"
+            )
+        )
+        assertTrue(s.contains("loaded == null || loaded.id != draftId"))
+        assertTrue(s.contains("draftId = draft.id"))
+    }
+
+    @Test fun pendingTakeAtomicExplicitResult() {
+        val s = studio
+        // معلومات ذرية بمؤقت وrename، ونتيجة صريحة، والأصل
+        // لا يُحذف قبل التزام النسخة والمعلومات (ج4)
+        assertTrue(s.contains("\${take.id}.meta.tmp"))
+        assertTrue(s.contains("tmp.renameTo(meta)"))
+        assertTrue(s.contains("private data class PendingPersist("))
+        assertTrue(s.contains("durable = false"))
+        val persist = s.substringAfter(
+            "private fun persistPendingTake("
+        ).substringBefore("private fun readPendingTakes()")
+        val metaAt = persist.indexOf("writePendingTakeMeta(actual)")
+        val deleteAt = persist.indexOf("sourceFile.delete()")
+        assertTrue(metaAt >= 0 && deleteAt > metaAt)
+        // لا وعد «لاحقاً» دائم عند فشل التثبيت، وصوت بلا
+        // معلومات يُكتشف بمسح المجلد
+        assertTrue(s.contains("لاحقاً (قد يُفقد)"))
+        assertTrue(s.contains("persistResult.durable"))
+        assertTrue(s.contains("val orphans = try {"))
     }
 
     @Test fun recordingKeptUntilRegistrationSucceeds() {

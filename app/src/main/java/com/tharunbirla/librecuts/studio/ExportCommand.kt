@@ -49,6 +49,15 @@ import kotlin.math.roundToInt
 object ExportCommand {
 
     private fun f(v: Double): String = String.format(Locale.US, "%.4f", v)
+
+    /**
+     * عامل atempo بدقة عالية (ج4): f بأربع خانات كانت
+     * تدوّر سرعة مستعادة 0.99996 إلى 1.0000 فينزاح توقيت
+     * الأحداث الداخلية (~120ms عند 50 دقيقة) ولا يصلحه
+     * apad/atrim الأخير. ثماني خانات تحفظها كما هي
+     */
+    internal fun tempoFactor(v: Double): String =
+        String.format(Locale.US, "%.8f", v)
     private fun sec(ms: Long): String = f(ms / 1000.0)
 
     /** نص مرسوم صورةً للتصدير (يرسمه ExportEngine عبر TextRenderer). */
@@ -1062,7 +1071,7 @@ object ExportCommand {
         if (segments.size == 1) {
             val chain = base.toMutableList()
             ClipMath.atempoChain(segments[0].third).forEach { factor ->
-                chain += "atempo=${f(factor)}"
+                chain += "atempo=${tempoFactor(factor)}"
             }
             filters += "[$inputIndex:a]${chain.joinToString(",")}$volumeFilter$finish[$outLabel]"
         } else {
@@ -1076,7 +1085,7 @@ object ExportCommand {
                     "asetpts=PTS-STARTPTS"
                 )
                 ClipMath.atempoChain(avgSpeed).forEach { factor ->
-                    chain += "atempo=${f(factor)}"
+                    chain += "atempo=${tempoFactor(factor)}"
                 }
                 filters += "[${outLabel}s$s]${chain.joinToString(",")}[${outLabel}p$s]"
                 partLabels += "[${outLabel}p$s]"

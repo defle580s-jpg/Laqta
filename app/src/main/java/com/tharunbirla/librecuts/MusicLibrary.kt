@@ -73,6 +73,22 @@ data class MusicPick(
  * writeIndex، ولا يُمسّ الحي إلا بعد نجاح المؤقت.
  */
 internal object DeletedMarkerFile {
+    fun read(dir: File, name: String): MutableMap<String, Long> = try {
+        val map = mutableMapOf<String, Long>()
+        File(dir, name).takeIf { it.isFile }
+            ?.readLines()?.forEach { line ->
+                val parts = line.trim().split('\t')
+                val fileName = parts.firstOrNull().orEmpty()
+                if (fileName.isNotEmpty()) {
+                    map[fileName] =
+                        parts.getOrNull(1)?.toLongOrNull() ?: 0L
+                }
+            }
+        map
+    } catch (e: Exception) {
+        mutableMapOf()
+    }
+
     fun write(dir: File, name: String, deleted: Map<String, Long>): Boolean {
         val live = File(dir, name)
         val tmp = File(dir, "$name.tmp")
@@ -101,6 +117,22 @@ internal object DeletedMarkerFile {
 }
 
 /**
+ * حالة استرداد حذف مكتبة (ج4): علامة معلّقة (-1) ثم سجل
+ * التزام منفصل قبل إزالة الفهرس، يُتراجع عنه إن فشلت.
+ * إعادة بناء فهرس تالف تستبعد الملتزم (في السجل، أو علامة
+ * مختومة/قديمة >= 0) وتحتفظ بمن فشلت إزالة فهرسه فبقي
+ * معلّقاً بلا التزام — كان يُستبعد كأنه حُذف فعلاً فيضيع.
+ */
+internal object DeletedRecovery {
+    const val PENDING = -1L
+
+    fun isPending(marker: Long?): Boolean = marker == PENDING
+
+    fun excludedFromRebuild(marker: Long?, committed: Boolean): Boolean =
+        committed || (marker != null && marker >= 0L)
+}
+
+/**
  * مخزن الأصوات الخاصة بالمستخدم داخل التطبيق.
  * الملفات تُنسخ إلى filesDir/music_library بأسماء آمنة فريدة، والبيانات الوصفية
  * (الاسم المعروض، المدة، المصدر، وقت الإضافة) تُحفظ في index.json داخل نفس المجلد.
@@ -112,6 +144,10 @@ object MusicLibraryStore {
     // أسماء محذوفة من المكتبة وبقي ملفها مؤجلاً (الاسم + وقت
     // الحذف): لا تُتبنّى مجدداً إن تلف الفهرس وأُعيد بناؤه
     private const val DELETED_NAME = ".deleted_names"
+    // سجل التزام الحذف (ج4): يُكتب قبل إزالة الفهرس
+    // ويُتراجع عنه عند فشلها، فيميّز الاسترداد ملتزماً
+    // من معلّق فشلت إزالته
+    private const val COMMIT_NAME = ".deleted_commit"
     // مهلة قبل الحذف الفعلي لملف محذوف من المكتبة: مرجع
     // مشروع مفتوح لم يُحفظ بعد أو لقطة تراجع لا يظهران في
     // JSON المسودات، فالحذف الفوري كان يدمّر بايتات قد
@@ -213,12 +249,13 @@ object MusicLibraryStore {
         val now = System.currentTimeMillis()
         var changed = false
         for (name in deleted.keys.toList()) {
-            // 0 = علامة معلّقة قبل التزام إزالة الفهرس (ج3):
-            // ما دام مفهرساً لا تبدأ مهلته ولا يُنظَّف، فتبقى
-            // العلامة معلّقة حتى تخرج إزالته فعلاً. علامة
-            // قديمة بلا وقت وغير مفهرسة تُختم الآن كما قبل
+            // معلّقة (-1، ج4) أو قديمة بلا وقت (0): ما دامت
+            // مفهرسة فإزالتها لم تلتزم، فلا تبدأ مهلة ولا
+            // تُنظَّف. غير المفهرسة خرجت فعلاً (أو قديمة):
+            // تُختم ويُكتب التزامها فيُستبعد عند أي إعادة بناء
             if ((deleted[name] ?: 0L) <= 0L && name !in indexed) {
                 deleted[name] = now; changed = true
+                commitDeleted(d, name, now)
             }
         }
         val candidates = deleted.entries
@@ -231,6 +268,11 @@ object MusicLibraryStore {
                 val f = File(d, name)
                 if (!f.exists() || f.delete()) {
                     deleted.remove(name); changed = true
+                    // الملف زال فعلاً: التزامه لا يعود لازماً
+                    val committed = readCommitted(d)
+                    if (committed.remove(name) != null) {
+                        DeletedMarkerFile.write(d, COMMIT_NAME, committed)
+                    }
                 }
             }
         }
@@ -263,28 +305,42 @@ object MusicLibraryStore {
             if (deleted.remove(file.name) != null &&
                 !writeDeleted(d, deleted)
             ) return@synchronized false
+            val committed = readCommitted(d)
+            if (committed.remove(file.name) != null &&
+                !DeletedMarkerFile.write(d, COMMIT_NAME, committed)
+            ) return@synchronized false
             return@synchronized true
         }
-        // العلامة قبل إزالة الفهرس (ج3): كان الفهرس يُزال
-        // أولاً ففشل العلامة يترك ملفاً بلا مدخل مكتبة وبلا
-        // أهلية تنظيف إن أُغلقت الورقة/انقطع التطبيق قبل
-        // إعادة المحاولة. العلامة معلّقة (0) فلا تبدأ
-        // المهلة ولا يُنظَّف ما دام مفهرساً
+        // العلامة قبل إزالة الفهرس (ج3) ومعلّقة صراحة
+        // (-1، ج4) فلا تبدأ المهلة ولا يُنظَّف ما دام
+        // مفهرساً، والاسترداد يعرف أنها لم تلتزم بعد
         val deleted = readDeleted(d)
-        if (deleted[file.name] != 0L) {
-            deleted[file.name] = 0L
+        if (!DeletedRecovery.isPending(deleted[file.name])) {
+            deleted[file.name] = DeletedRecovery.PENDING
             if (!writeDeleted(d, deleted)) return@synchronized false
         }
-        if (wasIndexed && !writeIndex(d, entries)) {
-            // بقي مفهرساً بعلامة معلّقة: غير مؤهل للتنظيف
-            // ومهلته لم تبدأ، وإعادة المحاولة تكمل من هنا
+        // سجل الالتزام قبل إزالة الفهرس (ج4): انقطاع بعده
+        // وقبل الإزالة/الختم يبقي الحذف ملتزماً في الاسترداد
+        // فلا يُبعث، وفشل إزالة معروف يُتراجع عنه أدناه
+        val now = System.currentTimeMillis()
+        if (!commitDeleted(d, file.name, now)) {
             return@synchronized false
         }
-        // خرج من الفهرس فعلاً: الآن فقط تبدأ مهلة الحذف.
-        // فشل الختم يبقي علامة معلّقة غير مفهرسة يختمها
-        // pruneDeleted عند أول list فلا يضيع التنظيف،
-        // ويُعلن الفشل ليُعاد فلا تُمسّ المفضلة قبل نجاحه
-        deleted[file.name] = System.currentTimeMillis()
+        if (wasIndexed && !writeIndex(d, entries)) {
+            // فشلت الإزالة وبقي مفهرساً: تراجع عن الالتزام
+            // فيحتفظ به الاسترداد كعنصر حي، وأعلن الفشل
+            // لتُعاد المحاولة من علامة معلّقة نظيفة
+            val committed = readCommitted(d)
+            if (committed.remove(file.name) != null) {
+                DeletedMarkerFile.write(d, COMMIT_NAME, committed)
+            }
+            return@synchronized false
+        }
+        // خرج من الفهرس فعلاً والتزامه مسجل: الختم يبدأ
+        // مهلة الحذف. فشله يُعلن ليُعاد (المحاولة التالية
+        // تكمل: غير مفهرس وملتزم أصلاً) فلا تُمسّ المفضلة
+        // قبل نجاح الحذف كاملاً
+        deleted[file.name] = now
         writeDeleted(d, deleted)
     }
 
@@ -315,20 +371,24 @@ object MusicLibraryStore {
         return found
     }
 
-    /** علامات المؤجلة: اسم الملف ← وقت حذفه من المكتبة (0 لعلامة قديمة بلا وقت). */
-    private fun readDeleted(d: File): MutableMap<String, Long> = try {
-        val map = mutableMapOf<String, Long>()
-        File(d, DELETED_NAME).takeIf { it.isFile }
-            ?.readLines()?.forEach { line ->
-                val parts = line.trim().split('\t')
-                val name = parts.firstOrNull().orEmpty()
-                if (name.isNotEmpty()) {
-                    map[name] = parts.getOrNull(1)?.toLongOrNull() ?: 0L
-                }
-            }
-        map
-    } catch (e: Exception) {
-        mutableMapOf()
+    /**
+     * علامات المؤجلة: اسم الملف ← وقت حذفه، أو
+     * [DeletedRecovery.PENDING] لمعلّق لم تلتزم إزالته،
+     * أو 0 لعلامة قديمة بلا وقت.
+     */
+    private fun readDeleted(d: File): MutableMap<String, Long> =
+        DeletedMarkerFile.read(d, DELETED_NAME)
+
+    /** سجل التزام الحذف: اسم الملف ← وقت التزام إزالته من الفهرس. */
+    private fun readCommitted(d: File): MutableMap<String, Long> =
+        DeletedMarkerFile.read(d, COMMIT_NAME)
+
+    /** يكتب التزام حذف [name] ذرياً مع بقية الملتزمات؛ true إن التزم. */
+    private fun commitDeleted(d: File, name: String, at: Long): Boolean {
+        val committed = readCommitted(d)
+        if (committed[name] == at) return true
+        committed[name] = at
+        return DeletedMarkerFile.write(d, COMMIT_NAME, committed)
     }
 
     /** true إن التزمت العلامات فعلاً ذرياً؛ فشلها يُفشل الحذف ليُعاد. */
@@ -461,11 +521,16 @@ object MusicLibraryStore {
         // لا فهرس (أو تالف): تبنّي الملفات الصوتية الموجودة في المجلد.
         val rebuilt = mutableListOf<Entry>()
         val deleted = readDeleted(d)
+        val committed = readCommitted(d)
         d.listFiles()?.forEach { file ->
             if (file.isFile && file.name != INDEX_NAME &&
                 !file.name.startsWith(".") &&
                 !file.name.endsWith(".tmp") &&
-                file.name !in deleted && file.length() > 0L
+                // ملتزم يُستبعد، ومعلّق فشلت إزالة فهرسه
+                // يُحتفظ به (ج4) لا يُعامل كمحذوف
+                !DeletedRecovery.excludedFromRebuild(
+                    deleted[file.name], file.name in committed
+                ) && file.length() > 0L
             ) {
                 rebuilt.add(
                     Entry(
