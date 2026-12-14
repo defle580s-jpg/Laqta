@@ -16,6 +16,16 @@ import kotlin.math.pow
  * وإجراءات (تقسيم/تكرار/حذف/استبدال/إضافة). التعديلات عبر [Host]
  * حتى يبقى التراجع/المعاينة/الحفظ عند المضيف.
  */
+/**
+ * حدّا بقاء المصدر عند قصّ بدايته ونهايته (بهذا الترتيب).
+ * الاتجاه بجهة التشغيل لا المصدر: قصّ بداية مصدر مقطع معكوس
+ * يقصّ ذيل تشغيله (الباقي رأسه) والعكس؛ بلا عكس تبقى الجهتان.
+ * مستخرجة لتُختبر الخريطة نفسها لا نصّها (CodeRabbit ج3).
+ */
+internal fun trimMinSpans(clip: VideoClip): Pair<Long, Long> =
+    ClipMath.minRetainedSourceMs(clip, fromStart = !clip.reversed) to
+        ClipMath.minRetainedSourceMs(clip, fromStart = clip.reversed)
+
 class ClipPanel(private val context: Context, private val host: Host) {
 
     interface Host {
@@ -237,10 +247,7 @@ class ClipPanel(private val context: Context, private val host: Host) {
         // الاتجاه بجهة التشغيل لا بجهة المصدر: قصّ بداية المصدر في
         // مقطع معكوس يقصّ ذيل التشغيل (الباقي رأسه) والعكس، كما
         // في setTrim/trimPlaybackSide؛ بلا عكس تبقى الجهتان كما هما
-        val minSpanFromStart =
-            ClipMath.minRetainedSourceMs(clip, fromStart = !clip.reversed)
-        val minSpanFromEnd =
-            ClipMath.minRetainedSourceMs(clip, fromStart = clip.reversed)
+        val (minSpanFromStart, minSpanFromEnd) = trimMinSpans(clip)
         // لقطة المقطع عند بدء إيماءة القص: كل تحديث يُشتق منها لا
         // من الحالة المعدّلة، فإعادة المنزلق لموضعه الأصلي قبل
         // الإفلات تستعيد الكي فريم التي تجاوزها السحب بدل فقدها

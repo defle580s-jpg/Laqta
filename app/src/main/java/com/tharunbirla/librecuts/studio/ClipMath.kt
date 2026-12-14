@@ -216,7 +216,10 @@ object ClipMath {
     fun atempoChain(speed: Double): List<Double> {
         var remaining = (if (speed.isFinite()) speed else 1.0)
             .coerceIn(MIN_SPEED.toDouble(), MAX_SPEED.toDouble())
-        if (kotlin.math.abs(remaining - 1.0) < 0.001) return emptyList()
+        // منطقة ميتة ضيقة جداً (ج3): 0.001 كانت تبتلع سرعة
+        // حقيقية مثل 0.999 فتخرج الصوت بسرعة 1.0. يُحذف
+        // الفلتر عند الوحدة الفعلية فقط (ضجيج فاصلة عائمة)
+        if (kotlin.math.abs(remaining - 1.0) < 1e-9) return emptyList()
         val factors = mutableListOf<Double>()
         while (remaining > 2.0) {
             factors += 2.0

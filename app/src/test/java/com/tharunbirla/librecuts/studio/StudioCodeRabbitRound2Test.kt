@@ -41,10 +41,11 @@ class StudioCodeRabbitRound2Test {
         val sheet = text.substringAfter("private fun showDeleteSheet")
             .substringBefore("private fun buttonsRow")
         assertTrue(sheet.contains("تعذّر الحذف، حاول مجدداً"))
-        assertTrue(
-            sheet.indexOf("if (!deleted)") <
-                sheet.indexOf("MusicFavoritesStore.remove")
-        )
+        // وجود الطرفين شرط قبل الترتيب: indexOf غائب يعيد
+        // -1 فيمرّ الترتيب كذباً (CodeRabbit ج3)
+        val guardAt = sheet.indexOf("if (!deleted)")
+        val removeAt = sheet.indexOf("MusicFavoritesStore.remove")
+        assertTrue(guardAt >= 0 && removeAt >= 0 && guardAt < removeAt)
     }
 
     @Test fun keyboardSliderRestoresFocusAfterPanelRebuild() {

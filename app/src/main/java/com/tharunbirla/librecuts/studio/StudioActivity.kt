@@ -478,6 +478,23 @@ class StudioActivity :
     // قبل بدء الحذف فيكتم saveDraftNow حفظ دورة الحياة عنها
     // حتى يُركَّب مشروع بديل، فلا يُحييها onPause أثناء الحذف
     private var deletedProjectId: String? = null
+    // حذف مسودة جارٍ (حالية أو غيرها، CodeRabbit ج3): قائمة
+    // المسودات محظورة حتى يستقر فلا يُحجز حفظ جديد يُحييها
+    private var deletingDraftId: String? = null
+    // تبديل مشروع بانتظار حفظ الحالي (CodeRabbit ج3): تبديل
+    // منافس يستبدل وجهة الانتظار ولا يبدأ حفظاً موازياً،
+    // والتعديلات أثناء الحفظ تُعاد لقطتها قبل التبديل
+    private var switchSaveInFlight = false
+    private var pendingSwitch: (() -> Unit)? = null
+    // أخذة تسجيل فشل تسجيلها بالمكتبة: ملفها ومعلومات إعادة
+    // محاولتها محفوظة على القرص مستقلة عن أي حوار (ج3)
+    private data class PendingTake(
+        val id: String, val file: File, val durationMs: Long,
+        val atMs: Long, val replaceId: String?,
+        val targetProjectId: String
+    )
+    private val pendingTakeInFlight = mutableSetOf<String>()
+    private var pendingTakeDialogOpen = false
     // حرّاس تكديس: نقر مزدوج سريع كان يفتح حوارين/ورقتين فوق بعض
     private var dialogOpen = false
     private var dialogSeq = 0
@@ -650,6 +667,9 @@ class StudioActivity :
             }
         )
         loadProjectIntoUi(keepPositionMs = 0L)
+        // أخذات تسجيل معلقة من جلسة/إعادة إنشاء سابقة (ج3):
+        // تُعرض للإعادة أو الحذف الصريح، وتبقى إن أُجّلت
+        handler.postDelayed({ offerPendingTakes() }, 600L)
         // زر رجوع النظام: كان بلا معالج فيخرج من الاستديو كله
         // ولوحة مفتوحة فيضيع المستخدم. الآن: إغلاق اللوحة، ثم
         // إلغاء التحديد، ثم الخروج (StudioNav)
@@ -751,6 +771,12 @@ class StudioActivity :
      * محفوظ لا شيء يُحفظ عنه فيمرّ فوراً.
      */
     private fun saveCurrentThen(onSaved: () -> Unit) {
+        // تبديل منافس أثناء حفظ جارٍ: أحدث وجهة تنتظر نفس
+        // الحفظ بدل سباق تبديلين على لقطة قديمة (ج3)
+        if (switchSaveInFlight) {
+            pendingSwitch = onSaved
+            return
+        }
         if (!::project.isInitialized ||
             project.id == deletedProjectId
         ) {
@@ -766,6 +792,25 @@ class StudioActivity :
             onSaved()
             return
         }
+        switchSaveInFlight = true
+        pendingSwitch = onSaved
+        attemptSaveCurrentThen()
+    }
+
+    /**
+     * محاولة حفظ واحدة للتبديل المنتظر: نجاح الكتابة وحده لا
+     * يكفي — إن عُدّل المشروع المغادر أثناءها (أو معاملة سحب
+     * مفتوحة) تُحفظ أحدث لقطة ويُعاد التحقق، فلا يُستبدل
+     * المشروع الحي بلقطة أقدم وتضيع تعديلات قُبلت قبل التبديل.
+     * تبدّل المشروع/حُذف بمسار آخر أثناء الحفظ يلغي الانتظار.
+     */
+    private fun attemptSaveCurrentThen(finalPass: Boolean = false) {
+        if (!switchSaveInFlight || isDestroyed) return
+        if (project.id == deletedProjectId) {
+            switchSaveInFlight = false
+            pendingSwitch = null
+            return
+        }
         saveRunnable?.let { handler.removeCallbacks(it) }
         val snapshotJson = DraftStore.toJson(project)
         val snapshotId = project.id
@@ -776,14 +821,46 @@ class StudioActivity :
                 snapshotRevision
             )
             withContext(Dispatchers.Main) {
-                if (ok) {
-                    onSaved()
-                } else {
+                if (!switchSaveInFlight) return@withContext
+                if (!ok) {
+                    switchSaveInFlight = false
+                    pendingSwitch = null
                     toast(
                         "تعذّر حفظ المسودة الحالية — لم يُبدَّل " +
                             "المشروع حتى لا تضيع تعديلاتك، حاول مجدداً"
                     )
+                    return@withContext
                 }
+                if (project.id != snapshotId ||
+                    project.id == deletedProjectId
+                ) {
+                    switchSaveInFlight = false
+                    pendingSwitch = null
+                    return@withContext
+                }
+                if (transactionStartJson != null) {
+                    // سحب جارٍ: انتظر استقراره ثم احفظ نتيجته
+                    handler.postDelayed(
+                        { attemptSaveCurrentThen(finalPass) }, 150L
+                    )
+                    return@withContext
+                }
+                if (DraftStore.toJson(project) != snapshotJson) {
+                    attemptSaveCurrentThen()
+                    return@withContext
+                }
+                if (!finalPass) {
+                    // حفظ أخير بمراجعة جديدة: حفظ تلقائي
+                    // وسيط قد كتب تعديلاً ثم تراجع عنه
+                    // المستخدم فعاد JSON للقطة، وبدون هذا
+                    // يبقى الوسيط على القرص عند إعادة الفتح
+                    attemptSaveCurrentThen(finalPass = true)
+                    return@withContext
+                }
+                val onSaved = pendingSwitch
+                pendingSwitch = null
+                switchSaveInFlight = false
+                onSaved?.invoke()
             }
         }
     }
@@ -3228,15 +3305,19 @@ class StudioActivity :
                     return
                 }
                 beginEdit()
-                val atCapacity =
-                    project.clips.size >= StudioProject.MAX_CLIPS
-                val right = ClipOps.splitClip(project, current.id, engine.positionMs)
+                // النتيجة المميزة مباشرة (ج3): رسالة السعة
+                // فقط عند CapacityFull، والموضع عند الرفض
+                val splitResult = ClipOps.splitClipResult(
+                    project, current.id, engine.positionMs
+                )
+                val right =
+                    (splitResult as? ClipOpResult.Success)?.clip
                 if (right == null) {
                     val window = TransitionMath.windowAt(
                         project, engine.positionMs
                     )
                     toast(
-                        if (atCapacity) {
+                        if (splitResult is ClipOpResult.CapacityFull) {
                             "بلغت حد المقاطع " +
                                 "(${StudioProject.MAX_CLIPS}) — " +
                                 "احذف مقطعاً قبل التقسيم"
@@ -3327,24 +3408,26 @@ class StudioActivity :
                     return
                 }
                 beginEdit()
-                // سعة من المستدعي (CodeRabbit ج2): تجميد الوسط
-                // يضيف مقطعين (تجميد + بقية) والحافة مقطعاً
-                val freeSlots =
-                    StudioProject.MAX_CLIPS - project.clips.size
-                val atEdge = pos - start <= 100L ||
-                    start + current.durationMs - pos <= 100L
-                val freeze = ClipOps.freezeAt(project, current.id, pos)
+                // النتيجة المميزة مباشرة (ج3): خانات مطلوبة/
+                // متاحة من CapacityFull وحدها، لا حساب مستدعٍ
+                // قد ينسب رفض موضع/انتقال للسعة
+                val freezeResult =
+                    ClipOps.freezeAtResult(project, current.id, pos)
+                val freeze =
+                    (freezeResult as? ClipOpResult.Success)?.clip
                 if (freeze == null) {
                     toast(
                         when {
-                            freeSlots <= 0 ->
-                                "بلغت حد المقاطع " +
-                                    "(${StudioProject.MAX_CLIPS}) — " +
-                                    "احذف مقطعاً قبل التجميد"
-                            !atEdge && freeSlots < 2 ->
+                            freezeResult is ClipOpResult.CapacityFull &&
+                                freezeResult.neededSlots == 2 &&
+                                freezeResult.availableSlots == 1 ->
                                 "تجميد وسط المقطع يحتاج مقعدين " +
                                     "شاغرين ولم يبقَ إلا واحد — " +
                                     "احذف مقطعاً أو جمّد عند حافة"
+                            freezeResult is ClipOpResult.CapacityFull ->
+                                "بلغت حد المقاطع " +
+                                    "(${StudioProject.MAX_CLIPS}) — " +
+                                    "احذف مقطعاً قبل التجميد"
                             else ->
                                 "لا تجميد داخل نافذة انتقال — " +
                                     "حرّك رأس التشغيل خارجها"
@@ -3412,13 +3495,14 @@ class StudioActivity :
         val wasEmpty = project.clips.isEmpty()
         toast("جارٍ إضافة المقاطع…")
         lifecycleScope.launch(Dispatchers.IO) {
-            var nonDurable = 0
-            val clips = uris.map { uri ->
-                if (!takePersistable(uri)) nonDurable++
-                clipFromUri(uri)
+            // كل مقطع مفحوص يحمل نتيجة منحه (ج3): العدّ
+            // بعد إدراج ناجح فقط فلا يُحذّر عن مرفوض بسقف
+            val probed = uris.map { uri ->
+                val temporaryGrant = !takePersistable(uri)
+                clipFromUri(uri) to temporaryGrant
             }
             withContext(Dispatchers.Main) {
-                if (clips.isEmpty()) {
+                if (probed.isEmpty()) {
                     toast("تعذّرت إضافة الوسائط")
                     return@withContext
                 }
@@ -3429,16 +3513,18 @@ class StudioActivity :
                 // المقاطع لا يُختار ولا يُحسب مضافاً
                 var lastInserted: VideoClip? = null
                 var inserted = 0
-                clips.forEach { clip ->
+                var nonDurable = 0
+                probed.forEach { (clip, temporaryGrant) ->
                     val before = project.clips.size
                     ClipOps.addClip(project, clip, after)
                     if (project.clips.size > before) {
                         inserted++
+                        if (temporaryGrant) nonDurable++
                         lastInserted = clip
                         after = clip.id
                     }
                 }
-                val rejected = clips.size - inserted
+                val rejected = probed.size - inserted
                 if (inserted > 0) {
                     changedClips(reload = true, resyncPreview = false)
                 }
@@ -3455,7 +3541,7 @@ class StudioActivity :
                                 "لبلوغ حد المقاطع " +
                                 "(${StudioProject.MAX_CLIPS})"
                         inserted == 1 ->
-                            "أُضيف المقطع «${clips.first().name}»"
+                            "أُضيف المقطع «${probed.first().first.name}»"
                         else -> "أُضيف $inserted مقاطع"
                     }
                 )
@@ -4830,109 +4916,19 @@ class StudioActivity :
             ) {
                 val replaceId = pendingReRecordId
                 pendingReRecordId = null
-                val targetProject = project
-                closePanel()
-                registerRecording(
-                    file, durationMs, atMs, replaceId, targetProject
+                val takeId = "take_${System.currentTimeMillis()}_" +
+                    System.nanoTime()
+                val take = PendingTake(
+                    id = takeId,
+                    file = File(
+                        pendingTakesDir(), "$takeId.m4a"
+                    ),
+                    durationMs = durationMs, atMs = atMs,
+                    replaceId = replaceId,
+                    targetProjectId = project.id
                 )
-            }
-
-            /**
-             * تسجيل المكتبة قد يفشل (CodeRabbit ج2): الملف
-             * المؤقت يبقى محفوظاً ولا يُحذف إلا بعد نجاح
-             * التسجيل، والفشل يعرض إعادة محاولة بدل رمي
-             * أخذة لا تُستعاد.
-             */
-            private fun registerRecording(
-                file: File, durationMs: Long, atMs: Long,
-                replaceId: String?, targetProject: StudioProject
-            ) {
-                lifecycleScope.launch(Dispatchers.IO) {
-                    val pick = MusicLibraryStore.addFile(
-                        this@StudioActivity, file,
-                        "تعليق صوتي " +
-                            AudioMath.formatTime(atMs),
-                        "record"
-                    )
-                    if (pick != null) file.delete()
-                    withContext(Dispatchers.Main) {
-                        if (pick == null) {
-                            if (!isFinishing && !isDestroyed) {
-                                AlertDialog.Builder(this@StudioActivity)
-                                    .setTitle("تعذّر حفظ التسجيل")
-                                    .setMessage(
-                                        "التسجيل محفوظ مؤقتاً ولم " +
-                                            "يُحذف — أعد المحاولة " +
-                                            "لإدخاله في «خاصتك»"
-                                    )
-                                    .setCancelable(false)
-                                    .setPositiveButton("إعادة المحاولة") { _, _ ->
-                                        registerRecording(
-                                            file, durationMs, atMs,
-                                            replaceId, targetProject
-                                        )
-                                    }
-                                    .setNegativeButton("حذف التسجيل") { _, _ ->
-                                        file.delete()
-                                        toast("حُذف التسجيل المؤقت")
-                                    }
-                                    .show()
-                            }
-                            return@withContext
-                        }
-                        // فحص مدة فاشل لا يرمي أخذة صالحة: مدة
-                        // التسجيل المقاسة بديل صادق
-                        val effectiveDuration =
-                            if (pick.durationMs > 0) pick.durationMs
-                            else durationMs
-                        if (project !== targetProject) {
-                            toast(
-                                "حُفظ التعليق في «خاصتك» — تبدّل " +
-                                    "المشروع فلم يُدرج فيه"
-                            )
-                            return@withContext
-                        }
-                        if (replaceId != null) {
-                            val clip = project.audioById(replaceId)
-                            if (clip == null || clip.locked) {
-                                // حُذفت/قُفلت أثناء الحفظ: لا إدراج
-                                // كتلة جديدة تعيدها من العدم
-                                toast(
-                                    "حُفظ التعليق في «خاصتك» — الكتلة " +
-                                        "الأصلية لم تعد متاحة للاستبدال"
-                                )
-                                return@withContext
-                            }
-                            if (clip != null && !clip.locked) {
-                                beginEdit()
-                                clip.uri = pick.uri.toString()
-                                clip.name = pick.name
-                                clip.source = pick.source
-                                clip.kind = "voice"
-                                clip.sourceDurationMs = effectiveDuration
-                                clip.trimStartMs = 0L
-                                clip.trimEndMs = 0L
-                                clip.keyframes = clip.keyframes
-                                    .filter {
-                                        it.offsetMs <= clip.durationMs
-                                    }.toMutableList()
-                                clip.beatsMs = mutableListOf()
-                                waveforms.remove(clip.id)
-                                changed(structural = true)
-                                endEdit()
-                                loadAudioWaveform(clip)
-                                select("audio", clip.id)
-                                showAudioPanel(clip)
-                                toast(
-                                    "أُعيد التسجيل وحُفظ في «خاصتك» " +
-                                        "مع الحفاظ على المستوى والتلاشي"
-                                )
-                                return@withContext
-                            }
-                        }
-                        insertVoiceover(pick, effectiveDuration, atMs)
-                    }
-                }
+                closePanel()
+                registerRecording(take, sourceFile = file)
             }
 
             override fun onCancelled() {
@@ -4953,6 +4949,265 @@ class StudioActivity :
             override fun toast(message: String) =
                 this@StudioActivity.toast(message)
         }
+
+    // ---------- أخذات تسجيل معلقة (CodeRabbit ج3) ----------
+    // فشل تسجيل المكتبة كان يعلّق الأخذة بحوار فقط: إغلاقه/
+    // إعادة إنشاء النشاط يضيّع معلومات الإعادة والملف
+    // المؤقت بالكاش قد يُنظَّف. الآن تُنسخ الأخذة لملفات
+    // التطبيق مع ملف معلومات (مدة/موضع/استبدال/مشروع هدف)
+    // قبل أول محاولة، وتبقى حتى نجاح التسجيل أو حذف صريح.
+
+    private fun pendingTakesDir(): File =
+        File(filesDir, "pending_voice_takes")
+
+    private fun pendingTakeMeta(take: PendingTake): File =
+        File(pendingTakesDir(), "${take.id}.meta")
+
+    /** نسخ الأخذة وكتابة معلوماتها (IO). يعيد الأخذة الفعلية. */
+    private fun persistPendingTake(
+        take: PendingTake, sourceFile: File
+    ): PendingTake {
+        var actual = take
+        try {
+            pendingTakesDir().mkdirs()
+            if (sourceFile.absolutePath != take.file.absolutePath) {
+                sourceFile.copyTo(take.file, overwrite = true)
+                sourceFile.delete()
+            }
+        } catch (e: Exception) {
+            // نسخ فاشل: الملف الأصلي يبقى مرجع الأخذة حتى
+            // لا تضيع، ومعلوماته تُحفظ بمساره
+            if (sourceFile.isFile) {
+                actual = take.copy(file = sourceFile)
+            }
+        }
+        try {
+            pendingTakesDir().mkdirs()
+            pendingTakeMeta(actual).writeText(
+                "durationMs=${actual.durationMs}\n" +
+                    "atMs=${actual.atMs}\n" +
+                    "replaceId=${actual.replaceId.orEmpty()}\n" +
+                    "targetProjectId=${actual.targetProjectId}\n" +
+                    "filePath=${actual.file.absolutePath}\n"
+            )
+        } catch (e: Exception) { }
+        return actual
+    }
+
+    /** الأخذات المعلقة المحفوظة، الأقدم أولاً. */
+    private fun readPendingTakes(): List<PendingTake> {
+        val metas = try {
+            pendingTakesDir().listFiles { f ->
+                f.name.endsWith(".meta")
+            }?.sortedBy { it.lastModified() }.orEmpty()
+        } catch (e: Exception) {
+            emptyList()
+        }
+        return metas.mapNotNull { meta ->
+            try {
+                val values = meta.readLines().mapNotNull { line ->
+                    val eq = line.indexOf('=')
+                    if (eq <= 0) null
+                    else line.substring(0, eq) to
+                        line.substring(eq + 1)
+                }.toMap()
+                val file = values["filePath"]?.let { File(it) }
+                if (file == null || !file.isFile ||
+                    file.length() <= 0L
+                ) {
+                    // معلومات بلا صوت: أخذة غير قابلة للاسترداد
+                    meta.delete()
+                    return@mapNotNull null
+                }
+                PendingTake(
+                    id = meta.name.removeSuffix(".meta"),
+                    file = file,
+                    durationMs =
+                        values["durationMs"]?.toLongOrNull() ?: 0L,
+                    atMs = values["atMs"]?.toLongOrNull() ?: 0L,
+                    replaceId = values["replaceId"]
+                        ?.takeIf { it.isNotEmpty() },
+                    targetProjectId =
+                        values["targetProjectId"].orEmpty()
+                )
+            } catch (e: Exception) {
+                null
+            }
+        }
+    }
+
+    private fun clearPendingTake(take: PendingTake) {
+        try { pendingTakeMeta(take).delete() } catch (e: Exception) { }
+        try { take.file.delete() } catch (e: Exception) { }
+    }
+
+    /** حذف صريح من المستخدم فقط، ثم عرض المعلقة التالية. */
+    private fun discardPendingTake(take: PendingTake) {
+        clearPendingTake(take)
+        toast("حُذف التسجيل المعلّق")
+        handler.post { offerPendingTakes() }
+    }
+
+    /**
+     * عرض أقدم أخذة معلقة عند بدء النشاط/بعد حسم سابقتها:
+     * إعادة محاولة، أو حذف صريح، أو تأجيل يبقيها محفوظة
+     * لعرض لاحق. حوار آخر مفتوح يؤجل العرض لا الأخذة.
+     */
+    private fun offerPendingTakes(attempt: Int = 0) {
+        if (isFinishing || isDestroyed) return
+        if (dialogOpen || pendingTakeDialogOpen) {
+            if (attempt < 20) {
+                handler.postDelayed(
+                    { offerPendingTakes(attempt + 1) }, 500L
+                )
+            }
+            return
+        }
+        val pending = readPendingTakes()
+            .filter { it.id !in pendingTakeInFlight }
+        val take = pending.firstOrNull() ?: return
+        pendingTakeDialogOpen = true
+        val more = if (pending.size > 1) {
+            " (ومعها ${pending.size - 1} أخرى معلقة)"
+        } else {
+            ""
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("تسجيل لم يُحفظ بعد")
+            .setMessage(
+                "تعليق صوتي عند " +
+                    "${AudioMath.formatTime(take.atMs)} محفوظ " +
+                    "على الجهاز ولم يدخل «خاصتك» بعد$more — " +
+                    "أعد المحاولة أو احذفه صراحة، والتأجيل " +
+                    "يبقيه لعرض لاحق."
+            )
+            .setCancelable(false)
+            .setPositiveButton("إعادة المحاولة") { _, _ ->
+                registerRecording(take)
+            }
+            .setNegativeButton("حذف التسجيل") { _, _ ->
+                discardPendingTake(take)
+            }
+            .setNeutralButton("لاحقاً", null)
+            .create()
+        dialog.setOnDismissListener {
+            pendingTakeDialogOpen = false
+        }
+        dialog.show()
+    }
+
+    /**
+     * تسجيل أخذة بالمكتبة ثم إدراجها بمشروعها الهدف إن كان
+     * ما زال الحالي (بالمعرّف لا بهوية الكائن فتنجو إعادة
+     * الإنشاء). الفشل يبقي الملف والمعلومات محفوظة ويعرض
+     * إعادة/حذفاً/تأجيلاً؛ النجاح وحده يمسح المعلقة.
+     */
+    private fun registerRecording(
+        take: PendingTake, sourceFile: File? = null
+    ) {
+        if (!pendingTakeInFlight.add(take.id)) return
+        lifecycleScope.launch(Dispatchers.IO) {
+            val persisted = persistPendingTake(
+                take, sourceFile ?: take.file
+            )
+            val pick = MusicLibraryStore.addFile(
+                this@StudioActivity, persisted.file,
+                "تعليق صوتي " + AudioMath.formatTime(persisted.atMs),
+                "record"
+            )
+            if (pick != null) clearPendingTake(persisted)
+            withContext(Dispatchers.Main) {
+                pendingTakeInFlight.remove(persisted.id)
+                if (pick == null) {
+                    // نشاط يغادر: الأخذة محفوظة وتُعرض عند
+                    // إعادة الإنشاء، لا حوار على نشاط ميت
+                    if (!isFinishing && !isDestroyed) {
+                        pendingTakeDialogOpen = true
+                        val dialog = AlertDialog.Builder(
+                            this@StudioActivity
+                        )
+                            .setTitle("تعذّر حفظ التسجيل")
+                            .setMessage(
+                                "التسجيل محفوظ على الجهاز ولم " +
+                                    "يُحذف — أعد المحاولة لإدخاله " +
+                                    "في «خاصتك»، أو أجّله فيبقى " +
+                                    "معلقاً لعرض لاحق"
+                            )
+                            .setCancelable(false)
+                            .setPositiveButton("إعادة المحاولة") { _, _ ->
+                                registerRecording(persisted)
+                            }
+                            .setNegativeButton("حذف التسجيل") { _, _ ->
+                                discardPendingTake(persisted)
+                            }
+                            .setNeutralButton("لاحقاً", null)
+                            .create()
+                        dialog.setOnDismissListener {
+                            pendingTakeDialogOpen = false
+                        }
+                        dialog.show()
+                    }
+                    return@withContext
+                }
+                // فحص مدة فاشل لا يرمي أخذة صالحة: مدة
+                // التسجيل المقاسة بديل صادق
+                val effectiveDuration =
+                    if (pick.durationMs > 0) pick.durationMs
+                    else persisted.durationMs
+                if (project.id != persisted.targetProjectId) {
+                    toast(
+                        "حُفظ التعليق في «خاصتك» — تبدّل " +
+                            "المشروع فلم يُدرج فيه"
+                    )
+                    handler.post { offerPendingTakes() }
+                    return@withContext
+                }
+                val replaceId = persisted.replaceId
+                if (replaceId != null) {
+                    val clip = project.audioById(replaceId)
+                    if (clip == null || clip.locked) {
+                        // حُذفت/قُفلت أثناء الحفظ: لا إدراج
+                        // كتلة جديدة تعيدها من العدم
+                        toast(
+                            "حُفظ التعليق في «خاصتك» — الكتلة " +
+                                "الأصلية لم تعد متاحة للاستبدال"
+                        )
+                        handler.post { offerPendingTakes() }
+                        return@withContext
+                    }
+                    beginEdit()
+                    clip.uri = pick.uri.toString()
+                    clip.name = pick.name
+                    clip.source = pick.source
+                    clip.kind = "voice"
+                    clip.sourceDurationMs = effectiveDuration
+                    clip.trimStartMs = 0L
+                    clip.trimEndMs = 0L
+                    clip.keyframes = clip.keyframes
+                        .filter {
+                            it.offsetMs <= clip.durationMs
+                        }.toMutableList()
+                    clip.beatsMs = mutableListOf()
+                    waveforms.remove(clip.id)
+                    changed(structural = true)
+                    endEdit()
+                    loadAudioWaveform(clip)
+                    select("audio", clip.id)
+                    showAudioPanel(clip)
+                    toast(
+                        "أُعيد التسجيل وحُفظ في «خاصتك» " +
+                            "مع الحفاظ على المستوى والتلاشي"
+                    )
+                    handler.post { offerPendingTakes() }
+                    return@withContext
+                }
+                insertVoiceover(
+                    pick, effectiveDuration, persisted.atMs
+                )
+                handler.post { offerPendingTakes() }
+            }
+        }
+    }
 
     private fun insertVoiceover(
         pick: MusicPick, durationMs: Long, atMs: Long
@@ -5044,6 +5299,16 @@ class StudioActivity :
 
     private fun showDraftsDialog() {
         if (blockWhileRecording()) return
+        // حذف معلق (ج3): فتح القائمة كان يلقط المشروع
+        // المغادر ويحجز مراجعة جديدة أعلى من شاهد الحذف
+        // فيُحيي المسودة بعد حذف ملفها. القائمة تنتظر
+        // استقرار الحذف، واكتماله يعيد فتحها بنفسه
+        if (deletingDraftId != null ||
+            project.id == deletedProjectId
+        ) {
+            toast("جارٍ حذف مسودة — انتظر لحظة")
+            return
+        }
         if (dialogOpen) return
         dialogOpen = true
         // حفظ متزامن قبل القائمة: الحفظ المؤجل على خيطه كان
@@ -5216,6 +5481,10 @@ class StudioActivity :
     }
 
     private fun openDraft(draft: StudioProject) {
+        if (draft.id == deletingDraftId) {
+            toast("جارٍ حذف هذه المسودة — انتظر لحظة")
+            return
+        }
         if (draft.id == project.id) {
             toast("هذه مسودتك الحالية")
             return
@@ -5339,16 +5608,29 @@ class StudioActivity :
                 // يحفظها من جديد فيُحييها رغم الشاهد إن وصل
                 // حفظه بعد اكتمال الحذف بمراجعة أحدث
                 val deletingCurrent = draft.id == project.id
+                // أي حذف معلق يغلق قائمة المسودات حتى يستقر
+                // (ج3)، والحالية تُكتم عن حفظ دورة الحياة
+                deletingDraftId = draft.id
                 if (deletingCurrent) {
                     deletedProjectId = draft.id
                     saveRunnable?.let { handler.removeCallbacks(it) }
                 }
                 lifecycleScope.launch(Dispatchers.IO) {
-                    val ok = DraftStore.delete(
-                        this@StudioActivity, draft.id
-                    )
-                    val remaining = DraftStore.list(this@StudioActivity)
+                    var ok = false
+                    var remaining = emptyList<StudioProject>()
+                    try {
+                        ok = DraftStore.delete(
+                            this@StudioActivity, draft.id
+                        )
+                        remaining =
+                            DraftStore.list(this@StudioActivity)
+                    } catch (e: Exception) {
+                        ok = false
+                    }
                     withContext(Dispatchers.Main) {
+                        if (deletingDraftId == draft.id) {
+                            deletingDraftId = null
+                        }
                         if (!ok) {
                             // فشل الحذف: المشروع حي، ارفع الكتم
                             // واحفظ ما تراكم أثناء المحاولة
@@ -5753,8 +6035,9 @@ class StudioActivity :
             addView(
                 StudioUi.tv(
                     this@StudioActivity,
-                    "ابقَ في الاستديو حتى ينتهي: إغلاقه أو " +
-                        "تدوير الشاشة يلغي التصدير. " +
+                    "ابقَ في الاستديو حتى ينتهي: مغادرته أو " +
+                        "إعادة إنشاء النشاط تلغي التصدير، " +
+                        "ولإيقافه استخدم زر «إلغاء التصدير». " +
                         "الحجم التقديري نحو ${ExportMath.formatBytes(estimate)}. " +
                         "كل أدوات الاستديو تخرج كما في المعاينة: مقاطع " +
                         "بقصها وسرعتها وفلاترها وانتقالاتها، تراكب ونص " +

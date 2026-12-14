@@ -24,6 +24,45 @@ import com.tharunbirla.librecuts.databinding.ActivityMainBinding
 import com.tharunbirla.librecuts.utils.ErrorCode
 import com.tharunbirla.librecuts.utils.setBounceClickListener
 
+/**
+ * هل يبقى الوصول إلى وسيط بعد انتهاء منح المشاركة المؤقت؟
+ * (CodeRabbit ج3) لا إعفاء بالسلطة وحدها: MediaStore لا تُعدّ
+ * دائمة إلا بإذن وسائط فعلي ممنوح وقت التشغيل لنوع المجموعة
+ * نفسه (إعلان المانيفست أو منح قراءة مؤقت لا يكفيان، و
+ * READ_MEDIA_VISUAL_USER_SELECTED يغطي المختار فقط فلا يُعفى
+ * به وسيط مشاركة قد لا يكون ضمنه)، وسلطة ببادئة الحزمة لا
+ * تُعفى أصلاً بلا منح دائم محفوظ — لا مزوّد خاص بنا يبرّرها.
+ * المنح الدائم المحفوظ وحده يكفي لأي سلطة.
+ */
+internal object DurableMediaAccess {
+    /** إذن الوسائط المستقل لمجموعة MediaStore، أو null إن غمض نوعها. */
+    fun mediaPermission(sdk: Int, pathSegments: List<String>): String? {
+        if (sdk < 33) return "android.permission.READ_EXTERNAL_STORAGE"
+        return when {
+            "video" in pathSegments ->
+                "android.permission.READ_MEDIA_VIDEO"
+            "images" in pathSegments ->
+                "android.permission.READ_MEDIA_IMAGES"
+            "audio" in pathSegments ->
+                "android.permission.READ_MEDIA_AUDIO"
+            else -> null
+        }
+    }
+
+    fun isDurable(
+        uri: String,
+        authority: String?,
+        pathSegments: List<String>,
+        persistedReadUris: Set<String>,
+        sdk: Int,
+        grantedPermissions: Set<String>
+    ): Boolean =
+        uri in persistedReadUris ||
+            (authority == "media" &&
+                mediaPermission(sdk, pathSegments)
+                    ?.let { it in grantedPermissions } == true)
+}
+
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
@@ -820,23 +859,36 @@ class MainActivity : AppCompatActivity() {
         // الدائمة الفعلية ونبلّغ إن بقي عنصر بمنح مؤقت فقط،
         // لأن مسودته قد لا تُفتح بعد انتهاء المنح ولا إعادة
         // الحفظ تستعيد الوصول.
-        var nonDurable = 0
         uris.forEach { uri ->
             try {
                 contentResolver.takePersistableUriPermission(
                     uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
             } catch (e: Exception) { }
-            // وسائط MediaStore تُقرأ بإذن الوسائط لا بمنح دائم،
-            // وملفاتنا بمزوّدنا: لا تحذير كاذب عليهما
-            val durable = uri.authority == "media" ||
-                uri.authority?.startsWith(packageName) == true ||
-                try {
-                    contentResolver.persistedUriPermissions.any {
-                        it.uri == uri && it.isReadPermission
-                    }
-                } catch (e: Exception) { false }
-            if (!durable) nonDurable++
+        }
+        // تحقق لكل عنصر بعد محاولات التثبيت (ج3): منح دائم
+        // محفوظ فعلاً، أو MediaStore بإذن وسائط ممنوح وقت
+        // التشغيل لنوعه. لا إعفاء بسلطة MediaStore أو بادئة
+        // الحزمة وحدها
+        val persistedRead = try {
+            contentResolver.persistedUriPermissions
+                .filter { it.isReadPermission }
+                .mapTo(HashSet()) { it.uri.toString() }
+        } catch (e: Exception) { emptySet<String>() }
+        val granted = listOf(
+            Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.READ_MEDIA_IMAGES,
+            Manifest.permission.READ_MEDIA_AUDIO,
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        ).filter {
+            ContextCompat.checkSelfPermission(this, it) ==
+                PackageManager.PERMISSION_GRANTED
+        }.toSet()
+        val nonDurable = uris.count { uri ->
+            !DurableMediaAccess.isDurable(
+                uri.toString(), uri.authority, uri.pathSegments,
+                persistedRead, Build.VERSION.SDK_INT, granted
+            )
         }
         if (nonDurable > 0) {
             showToast(
@@ -859,8 +911,13 @@ class MainActivity : AppCompatActivity() {
             data = uris[0]
             // منح القراءة ينتقل عبر ClipData لكل العناصر،
             // لا عبر الإضافات وحدها (5.6)
-            clipData = android.content.ClipData.newUri(
-                contentResolver, "laqta-shared", uris[0]
+            // ClipData يدوي: newUri كان يستعلم نوع MIME من
+            // مزوّد المرسل على الخيط الرئيسي (ج3)
+            clipData = android.content.ClipData(
+                android.content.ClipDescription(
+                    "laqta-shared", arrayOf("*/*")
+                ),
+                android.content.ClipData.Item(uris[0])
             ).apply {
                 uris.drop(1).forEach {
                     addItem(android.content.ClipData.Item(it))
@@ -926,24 +983,41 @@ class MainActivity : AppCompatActivity() {
         // عند أي إعادة إنشاء لاحقة للرئيسية
         setIntent(Intent())
         val uris = uriSet.toList()
+        val declaredType = intent.type
         val routing = com.tharunbirla.librecuts.utils.ShareRouting
-        // فحص محدود (6.8): حلّ نوع كل عنصر IPC على الخيط
-        // الرئيسي، فيتوقف بعد تجاوز سقف القبول أو حد
-        // الفحص بدل تجميد الفتح بمشاركة ضخمة
-        val typed = mutableListOf<Pair<Uri, String?>>()
-        var scanned = 0
-        for (uri in uris) {
-            if (routing.scanEnough(typed.size, scanned)) break
-            scanned++
-            val declared = intent.type
-            val type = if (routing.isMediaType(declared) &&
-                uris.size == 1
-            ) declared else try {
-                contentResolver.getType(uri) ?: declared
-            } catch (e: Exception) { declared }
-            if (routing.isMediaType(type)) typed.add(uri to type)
-        }
-        val truncatedScan = scanned < uris.size
+        // حلّ نوع كل عنصر IPC عند مزوّد اختاره المرسل (ج3):
+        // كان متزامناً على الخيط الرئيسي فمزوّد بطيء يجمّد
+        // الفتح، وسقف الفحص يحدّ العدد لا زمن الاستعلام
+        // الواحد. التصنيف في خلفية والتوجيه يعود للرئيسي؛
+        // إن انتهت الشاشة أثناءه لا يُفتح شيء بعدها
+        Thread({
+            // فحص محدود (6.8): يتوقف بعد تجاوز سقف القبول
+            // أو حد الفحص بدل فحص مشاركة ضخمة كلها
+            val typed = mutableListOf<Pair<Uri, String?>>()
+            var scanned = 0
+            for (uri in uris) {
+                if (routing.scanEnough(typed.size, scanned)) break
+                scanned++
+                val type = if (routing.isMediaType(declaredType) &&
+                    uris.size == 1
+                ) declaredType else try {
+                    contentResolver.getType(uri) ?: declaredType
+                } catch (e: Exception) { declaredType }
+                if (routing.isMediaType(type)) typed.add(uri to type)
+            }
+            val truncatedScan = scanned < uris.size
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                routeSharedMedia(typed, truncatedScan)
+            }
+        }, "laqta-share-classify").start()
+    }
+
+    /** توجيه وسائط مشاركة صُنّفت أنواعها (على الخيط الرئيسي). */
+    private fun routeSharedMedia(
+        typed: List<Pair<Uri, String?>>, truncatedScan: Boolean
+    ) {
+        val routing = com.tharunbirla.librecuts.utils.ShareRouting
         when (routing.destination(typed.map { it.second })) {
             com.tharunbirla.librecuts.utils.ShareRouting.Destination.NONE ->
                 showToast("تعذّر فتح هذا الملف في لقطة")

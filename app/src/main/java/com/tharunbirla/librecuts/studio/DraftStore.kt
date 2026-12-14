@@ -85,6 +85,21 @@ object DraftStore {
     fun saveJson(
         context: Context, id: String, json: String,
         revision: Long = claimRevision(id)
+    ): Boolean = saveJsonInDir(dir(context), id, json, revision)
+
+    /**
+     * قلب [saveJson] بلا Context ليُختبر فشل الالتزام بعد كتابة
+     * المؤقت (CodeRabbit ج3): [commit] ينقل المؤقت للوجهة،
+     * وfalse/استثناء منه فشلٌ يبقي الشاهد ولا يحدّث المكتوبة.
+     */
+    @Synchronized
+    internal fun saveJsonInDir(
+        dir: File, id: String, json: String, revision: Long,
+        commit: (tmp: File, dest: File) -> Boolean = { tmp, dest ->
+            // بعض أنظمة الملفات لا تستبدل بالrename: انسخ ثم احذف
+            if (tmp.renameTo(dest)) true
+            else { tmp.copyTo(dest, overwrite = true); tmp.delete(); true }
+        }
     ): Boolean {
         val safeId = safeId(id)
         val tombstone = deletedAtRevision[safeId]
@@ -94,22 +109,16 @@ object DraftStore {
         // (مراجعته <= الشاهد لكنه يصل بعد فشل الأحدث) فيُحيي
         // المحذوفة. يُزال فقط بعد نجاح الكتابة أدناه.
         if (revision < (writtenRevision[safeId] ?: 0L)) return true
-        val tmp = File(dir(context), "$safeId.${System.nanoTime()}.tmp")
+        val tmp = File(dir, "$safeId.${System.nanoTime()}.tmp")
         return try {
             tmp.writeText(json)
-            val dest = File(dir(context), "$safeId.json")
-            if (tmp.renameTo(dest)) {
-                writtenRevision[safeId] = revision
-                deletedAtRevision.remove(safeId)
-                true
-            } else {
-                // بعض أنظمة الملفات لا تستبدل بالrename: انسخ ثم احذف المؤقت
-                tmp.copyTo(dest, overwrite = true)
+            if (!commit(tmp, File(dir, "$safeId.json"))) {
                 tmp.delete()
-                writtenRevision[safeId] = revision
-                deletedAtRevision.remove(safeId)
-                true
+                return false
             }
+            writtenRevision[safeId] = revision
+            deletedAtRevision.remove(safeId)
+            true
         } catch (e: Exception) {
             tmp.delete()
             false
@@ -145,11 +154,15 @@ object DraftStore {
      * الطابور أُنشئ قبل الحذف من إعادة إنشاء الملف بعده.
      * true إن غاب الملف بعد المحاولة فعلاً.
      */
+    fun delete(context: Context, id: String): Boolean =
+        deleteInDir(dir(context), id)
+
+    /** قلب [delete] بلا Context للاختبار (CodeRabbit ج3). */
     @Synchronized
-    fun delete(context: Context, id: String): Boolean {
+    internal fun deleteInDir(dir: File, id: String): Boolean {
         val safe = safeId(id)
         deletedAtRevision[safe] = claimedRevision[safe] ?: 0L
-        val dest = File(dir(context), "$safe.json")
+        val dest = File(dir, "$safe.json")
         dest.delete()
         return !dest.exists()
     }

@@ -66,6 +66,41 @@ data class MusicPick(
 )
 
 /**
+ * كتابة علامات الحذف المؤجل ذرياً (CodeRabbit ج3): كانت
+ * writeText تقصّ الملف الحي قبل جاهزية البديل، فانقطاع
+ * أثناءها يفقد علامات سابقة وتصبح ملفاتها غير مؤهلة
+ * للتنظيف/قابلة للتبنّي. مؤقت + sync + rename كما في
+ * writeIndex، ولا يُمسّ الحي إلا بعد نجاح المؤقت.
+ */
+internal object DeletedMarkerFile {
+    fun write(dir: File, name: String, deleted: Map<String, Long>): Boolean {
+        val live = File(dir, name)
+        val tmp = File(dir, "$name.tmp")
+        return try {
+            if (deleted.isEmpty()) {
+                tmp.delete()
+                !live.exists() || live.delete()
+            } else {
+                FileOutputStream(tmp).use { out ->
+                    out.write(
+                        deleted.entries.joinToString("\n") {
+                            "${it.key}\t${it.value}"
+                        }.toByteArray(Charsets.UTF_8)
+                    )
+                    out.flush()
+                    out.fd.sync()
+                }
+                if (tmp.renameTo(live)) true
+                else { tmp.delete(); false }
+            }
+        } catch (e: Exception) {
+            tmp.delete()
+            false
+        }
+    }
+}
+
+/**
  * مخزن الأصوات الخاصة بالمستخدم داخل التطبيق.
  * الملفات تُنسخ إلى filesDir/music_library بأسماء آمنة فريدة، والبيانات الوصفية
  * (الاسم المعروض، المدة، المصدر، وقت الإضافة) تُحفظ في index.json داخل نفس المجلد.
@@ -178,7 +213,11 @@ object MusicLibraryStore {
         val now = System.currentTimeMillis()
         var changed = false
         for (name in deleted.keys.toList()) {
-            if ((deleted[name] ?: 0L) <= 0L) {
+            // 0 = علامة معلّقة قبل التزام إزالة الفهرس (ج3):
+            // ما دام مفهرساً لا تبدأ مهلته ولا يُنظَّف، فتبقى
+            // العلامة معلّقة حتى تخرج إزالته فعلاً. علامة
+            // قديمة بلا وقت وغير مفهرسة تُختم الآن كما قبل
+            if ((deleted[name] ?: 0L) <= 0L && name !in indexed) {
                 deleted[name] = now; changed = true
             }
         }
@@ -212,22 +251,41 @@ object MusicLibraryStore {
         val d = dir(context)
         val file = fileInLibrary(d, pick.uri) ?: return@synchronized false
         val entries = readIndex(d)
-        val removedEntry = entries.removeAll { it.fileName == file.name }
-        if (removedEntry && !writeIndex(d, entries)) {
-            return@synchronized false
-        }
+        val wasIndexed = entries.any { it.fileName == file.name }
+        entries.removeAll { it.fileName == file.name }
         if (!file.exists()) {
-            // غائب أصلاً: الهدف متحقق، ونظّف علامة يتيمة إن وُجدت
+            // غائب أصلاً: إزالة الفهرس ثم تنظيف علامة يتيمة،
+            // وفشل أي التزام يُعلن ليُعاد لا نجاحاً كاذباً
+            if (wasIndexed && !writeIndex(d, entries)) {
+                return@synchronized false
+            }
             val deleted = readDeleted(d)
-            if (deleted.remove(file.name) != null) writeDeleted(d, deleted)
+            if (deleted.remove(file.name) != null &&
+                !writeDeleted(d, deleted)
+            ) return@synchronized false
             return@synchronized true
         }
+        // العلامة قبل إزالة الفهرس (ج3): كان الفهرس يُزال
+        // أولاً ففشل العلامة يترك ملفاً بلا مدخل مكتبة وبلا
+        // أهلية تنظيف إن أُغلقت الورقة/انقطع التطبيق قبل
+        // إعادة المحاولة. العلامة معلّقة (0) فلا تبدأ
+        // المهلة ولا يُنظَّف ما دام مفهرساً
         val deleted = readDeleted(d)
-        if (file.name !in deleted) {
-            deleted[file.name] = System.currentTimeMillis()
+        if (deleted[file.name] != 0L) {
+            deleted[file.name] = 0L
             if (!writeDeleted(d, deleted)) return@synchronized false
         }
-        true
+        if (wasIndexed && !writeIndex(d, entries)) {
+            // بقي مفهرساً بعلامة معلّقة: غير مؤهل للتنظيف
+            // ومهلته لم تبدأ، وإعادة المحاولة تكمل من هنا
+            return@synchronized false
+        }
+        // خرج من الفهرس فعلاً: الآن فقط تبدأ مهلة الحذف.
+        // فشل الختم يبقي علامة معلّقة غير مفهرسة يختمها
+        // pruneDeleted عند أول list فلا يضيع التنظيف،
+        // ويُعلن الفشل ليُعاد فلا تُمسّ المفضلة قبل نجاحه
+        deleted[file.name] = System.currentTimeMillis()
+        writeDeleted(d, deleted)
     }
 
     /**
@@ -273,20 +331,9 @@ object MusicLibraryStore {
         mutableMapOf()
     }
 
-    /** true إن التزمت العلامات فعلاً؛ فشلها يُفشل الحذف ليُعاد لا ليُعلن نجاحاً كاذباً. */
-    private fun writeDeleted(d: File, deleted: Map<String, Long>): Boolean = try {
-        val f = File(d, DELETED_NAME)
-        if (deleted.isEmpty()) {
-            !f.exists() || f.delete()
-        } else {
-            f.writeText(
-                deleted.entries.joinToString("\n") { "${it.key}\t${it.value}" }
-            )
-            true
-        }
-    } catch (e: Exception) {
-        false
-    }
+    /** true إن التزمت العلامات فعلاً ذرياً؛ فشلها يُفشل الحذف ليُعاد. */
+    private fun writeDeleted(d: File, deleted: Map<String, Long>): Boolean =
+        DeletedMarkerFile.write(d, DELETED_NAME, deleted)
 
     /** يغيّر الاسم المعروض فقط (اسم الملف على القرص ثابت). */
     fun rename(context: Context, pick: MusicPick, newName: String): Boolean {

@@ -309,39 +309,67 @@ class StudioCodeRabbitClipTest {
     }
 
     @Test fun reversedTrimLimitsUsePlaybackEdges() {
-        // منحدر 0.1←5: بقاء رأس التشغيل (بطيء) يحتاج مصدراً قليلاً
-        // وبقاء ذيله (سريع) يحتاج كثيراً؛ لوحة القص تعكس الجهتين
-        // للمقطع المعكوس لأن بداية مصدره هي ذيل تشغيله
-        val clip = video(source = 10000).apply {
+        // منحدر 0.1←5: بقاء رأس التشغيل (بطيء) يحتاج مصدراً
+        // قليلاً وبقاء ذيله (سريع) يحتاج كثيراً. الخريطة
+        // الإنتاجية trimMinSpans تُختبر مباشرة أمامياً
+        // ومعكوساً (CodeRabbit ج3): تبديل حدّيها يُفشل هنا
+        fun ramp(reversed: Boolean) = video(source = 10000).apply {
+            this.reversed = reversed
             speedPoints = mutableListOf(
                 SpeedPoint(0f, 0.1f), SpeedPoint(1f, 5f)
             )
         }
-        assertTrue(ClipMath.minRetainedSourceMs(clip, false) < 50L)
-        assertTrue(ClipMath.minRetainedSourceMs(clip, true) > 400L)
-        val panel = listOf(
-            java.io.File(
-                "app/src/main/java/com/tharunbirla/librecuts/studio/ClipPanel.kt"
-            ),
-            java.io.File(
-                "../app/src/main/java/com/tharunbirla/librecuts/studio/ClipPanel.kt"
-            ),
-            java.io.File(
-                "src/main/java/com/tharunbirla/librecuts/studio/ClipPanel.kt"
+        // أمامي: قص بداية المصدر يبقي ذيل التشغيل السريع
+        // (كثير) وقص نهايته يبقي رأسه البطيء (قليل)
+        val fwd = ramp(false)
+        val (fwdFromStart, fwdFromEnd) = trimMinSpans(fwd)
+        assertEquals(
+            ClipMath.minRetainedSourceMs(fwd, fromStart = true),
+            fwdFromStart
+        )
+        assertEquals(
+            ClipMath.minRetainedSourceMs(fwd, fromStart = false),
+            fwdFromEnd
+        )
+        assertTrue(fwdFromStart > 400L)
+        assertTrue(fwdFromEnd < 50L)
+        // معكوس: بداية المصدر هي ذيل التشغيل، فينعكس الحدان
+        val rev = ramp(true)
+        val (revFromStart, revFromEnd) = trimMinSpans(rev)
+        assertEquals(
+            ClipMath.minRetainedSourceMs(rev, fromStart = false),
+            revFromStart
+        )
+        assertEquals(
+            ClipMath.minRetainedSourceMs(rev, fromStart = true),
+            revFromEnd
+        )
+        assertTrue(revFromStart < 50L)
+        assertTrue(revFromEnd > 400L)
+    }
+
+    @Test fun speedGestureRestoresCameraDurationBeforeClamp() {
+        // مدة الكاميرا الأصلية تُستعاد قبل قصّها في إيماءة
+        // السرعة (فُصلت عن اختبار حدود القص، CodeRabbit ج3)
+        val roots = listOf(
+            "app/src/main/java",
+            "../app/src/main/java",
+            "src/main/java"
+        )
+        val rel = "com/tharunbirla/librecuts/studio/ClipPanel.kt"
+        val panel = roots.map { java.io.File(it, rel) }
+            .firstOrNull { it.isFile }?.readText()
+            ?: throw AssertionError(
+                "لم يُوجد $rel في أي جذر مرشح: $roots"
             )
-        ).firstOrNull { it.isFile }?.readText()
-        if (panel != null) {
-            assertTrue(panel.contains("fromStart = !clip.reversed"))
-            assertTrue(panel.contains("fromStart = clip.reversed"))
-            // مدة الكاميرا الأصلية تُستعاد قبل قصّها في إيماءة السرعة
-            val restore = panel.indexOf(
-                "clip.motion?.cameraDurationMs =\n                                speedGestureCameraDurationMs"
-            )
-            val clamp = panel.indexOf(
-                "MotionOps.clampCameraDuration(clip)", restore
-            )
-            assertTrue(restore >= 0 && clamp > restore)
-        }
+        val restore = panel.indexOf(
+            "clip.motion?.cameraDurationMs =\n" +
+                "                                speedGestureCameraDurationMs"
+        )
+        val clamp = panel.indexOf(
+            "MotionOps.clampCameraDuration(clip)", restore
+        )
+        assertTrue(restore >= 0 && clamp > restore)
     }
 
     @Test fun trimAudioShortRemainderCanGrow() {

@@ -208,13 +208,31 @@ object ProjectOps {
         // حتى بأقصى نمو ممكن يبقى مرفوضاً كما كان
         val boundedEnd = minOf(newEndMs, maxEnd)
         val maxAllowedStart = boundedEnd - MIN_CLIP_MS
-        // كتلة بلا مجال بداية صالح: coerceIn بمدى فارغ كان يرمي
-        // IllegalArgumentException من معالج لمس حواف القص فينهار
-        // التطبيق. تبقى الكتلة كما هي
-        if (maxAllowedStart < minAllowedStart) return false
-        var start = newStartMs.coerceIn(minAllowedStart, maxAllowedStart)
-        var end = newEndMs.coerceIn(start + MIN_CLIP_MS, max(maxEnd, start + MIN_CLIP_MS))
-        if (end - start < MIN_CLIP_MS) return false
+        var start: Long
+        var end: Long
+        if (clip.durationMs >= MIN_CLIP_MS &&
+            newStartMs == clip.startMs &&
+            newEndMs < clip.startMs + MIN_CLIP_MS
+        ) {
+            // سحب حافة يمين تجاوز الحد الأدنى (ج3): اليسار
+            // ثابت فلا يُرفض الطلب لحدّ بداية سالب/أصغر من
+            // المسموح ولا تنزاح الحافة اليسرى تعويضاً، بل
+            // تُثبَّت النهاية عند الحد الأدنى نفسه. مصدرها
+            // متاح حتماً: نهاية الكتلة الحالية أبعد وmaxEnd
+            // لا يقصّر عنها
+            start = clip.startMs
+            end = clip.startMs + MIN_CLIP_MS
+        } else {
+            // كتلة بلا مجال بداية صالح (بقية قصيرة طلبها لا
+            // يبلغ MIN_CLIP_MS حتى بنموّها المطلوب): coerceIn
+            // بمدى فارغ كان يرمي من معالج اللمس، فتبقى كما هي
+            if (maxAllowedStart < minAllowedStart) return false
+            start = newStartMs.coerceIn(minAllowedStart, maxAllowedStart)
+            end = newEndMs.coerceIn(
+                start + MIN_CLIP_MS, max(maxEnd, start + MIN_CLIP_MS)
+            )
+            if (end - start < MIN_CLIP_MS) return false
+        }
         val deltaStart = start - clip.startMs
         clip.trimStartMs += deltaStart
         clip.startMs = start
