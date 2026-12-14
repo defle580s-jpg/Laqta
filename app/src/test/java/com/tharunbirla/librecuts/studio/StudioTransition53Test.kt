@@ -40,7 +40,7 @@ class StudioTransition53Test {
     )
 
     @Test fun library118SearchableMultiWord() {
-        assertEquals(118, TransitionMath.TYPES.size)
+        assertEquals(128, TransitionMath.TYPES.size) // 118 قديم + 10 xfade (7.2)
         assertEquals(13, TransitionMath.EASINGS.size)
         val searches = mapOf(
             "كهرماني" to "fade_amber",

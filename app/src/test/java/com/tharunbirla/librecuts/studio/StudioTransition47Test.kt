@@ -32,7 +32,7 @@ class StudioTransition47Test {
     }
 
     @Test fun library118BalancedAndSearchable() {
-        assertEquals(118, TransitionMath.TYPES.size)
+        assertEquals(128, TransitionMath.TYPES.size) // 118 قديم + 10 xfade (7.2)
         val counts = TransitionMath.CATEGORIES.associateWith {
             TransitionMath.filter(it, "").size
         }

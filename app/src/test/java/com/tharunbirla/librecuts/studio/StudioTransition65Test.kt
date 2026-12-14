@@ -40,7 +40,7 @@ class StudioTransition65Test {
     )
 
     @Test fun library118Searchable() {
-        assertEquals(118, TransitionMath.TYPES.size)
+        assertEquals(128, TransitionMath.TYPES.size) // 118 قديم + 10 xfade (7.2)
         assertEquals(13, TransitionMath.EASINGS.size)
         // ثلاثة جديدة لكل تصنيف فوق عدّ 5.9
         assertEquals(17, TransitionMath.CATEGORY_COUNTS["أساسية"])

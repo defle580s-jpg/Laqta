@@ -79,9 +79,9 @@ class StudioAudit71Test {
     }
 
     @Test fun all118TransitionsPoseFiniteWithFullEnds() {
-        assertEquals(118, TransitionMath.TYPES.size)
+        assertEquals(128, TransitionMath.TYPES.size) // 118 قديم + 10 xfade (7.2)
         assertEquals(
-            118, TransitionMath.TYPES.map { it.id }.distinct().size
+            128, TransitionMath.TYPES.map { it.id }.distinct().size
         )
         assertEquals(13, TransitionMath.EASINGS.size)
         for (type in TransitionMath.TYPES) {

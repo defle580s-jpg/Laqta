@@ -392,9 +392,9 @@ class StudioTransitionTest {
 
     @Test fun library118CategorizedSearchableDistinct() {
         // 3.5/4.1/5.3: 88 نوعاً مصنفاً، كلها في تصنيفات معلنة، بلا تكرار
-        assertEquals(118, TransitionMath.TYPES.size)
+        assertEquals(128, TransitionMath.TYPES.size) // 118 قديم + 10 xfade (7.2)
         assertEquals(
-            118, TransitionMath.TYPES.map { it.id }.distinct().size
+            128, TransitionMath.TYPES.map { it.id }.distinct().size
         )
         assertTrue(TransitionMath.TYPES.all {
             it.category in TransitionMath.CATEGORIES &&
@@ -406,7 +406,7 @@ class StudioTransitionTest {
                 TransitionMath.filter(cat, "").all { it.category == cat }
             )
         }
-        assertEquals(118, TransitionMath.filter(null, "").size)
+        assertEquals(128, TransitionMath.filter(null, "").size)
         assertTrue(
             TransitionMath.filter(null, "قطري").size >= 8
         )
