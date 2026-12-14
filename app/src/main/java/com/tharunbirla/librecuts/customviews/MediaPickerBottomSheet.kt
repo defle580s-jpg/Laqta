@@ -1,6 +1,5 @@
 package com.tharunbirla.librecuts.customviews
 
-import android.Manifest
 import android.content.ContentUris
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -35,6 +34,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import kotlinx.coroutines.Job
 
 class MediaPickerBottomSheet : BottomSheetDialogFragment() {
 
@@ -48,13 +48,64 @@ class MediaPickerBottomSheet : BottomSheetDialogFragment() {
         val type: MediaType,
         val dateAdded: Long,
         val bucketName: String = "All",
-        val artist: String = "Unknown Artist",
+        val artist: String = "فنان غير معروف",
         val localFile: File? = null
     )
 
     var initialMediaType: MediaType = MediaType.VIDEO
     var showCategoryTabs: Boolean = false
     var showAudioTab: Boolean = true
+
+    companion object {
+        private const val ARG_INITIAL = "initial_type"
+        private const val ARG_TABS = "show_tabs"
+        private const val ARG_AUDIO_TAB = "show_audio_tab"
+        private const val STATE_TYPE = "current_type"
+        private const val STATE_ALBUM = "selected_album"
+        private const val MAX_FALLBACK_CANDIDATES = 5000
+        private const val MAX_FALLBACK_ITEMS = 300
+        private val VIDEO_EXTS =
+            setOf("mp4", "mkv", "mov", "avi", "3gp", "webm")
+        private val IMAGE_EXTS =
+            setOf("jpg", "jpeg", "png", "webp", "gif", "bmp")
+        private val AUDIO_EXTS =
+            setOf("mp3", "wav", "m4a", "aac", "ogg", "flac")
+
+        /**
+         * إعداد المنتقي في arguments (6.2): كان في حقول عادية
+         * فإعادة إنشاء الورقة (تدوير/قتل عملية) تصفّره
+         * وتصفّر المستمعين، فيصير نقر أي عنصر إغلاقاً صامتاً
+         * بلا فتح شيء. المستمعان يعيد ربطهما المستدعي.
+         */
+        fun newInstance(
+            initial: MediaType, showTabs: Boolean, showAudio: Boolean
+        ) = MediaPickerBottomSheet().apply {
+            arguments = Bundle().apply {
+                putString(ARG_INITIAL, initial.name)
+                putBoolean(ARG_TABS, showTabs)
+                putBoolean(ARG_AUDIO_TAB, showAudio)
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        arguments?.let { args ->
+            initialMediaType = try {
+                MediaType.valueOf(
+                    args.getString(ARG_INITIAL) ?: MediaType.VIDEO.name
+                )
+            } catch (e: Exception) { MediaType.VIDEO }
+            showCategoryTabs = args.getBoolean(ARG_TABS)
+            showAudioTab = args.getBoolean(ARG_AUDIO_TAB, true)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(STATE_TYPE, currentMediaType.name)
+        outState.putString(STATE_ALBUM, selectedAlbum)
+    }
     var onMediaSelectedListener: ((Uri) -> Unit)? = null
     var onBrowseSystemFoldersRequested: (() -> Unit)? = null
 
@@ -73,23 +124,43 @@ class MediaPickerBottomSheet : BottomSheetDialogFragment() {
     private lateinit var tvSelectedAlbumName: TextView
 
     private val allFetchedItems = mutableListOf<MediaModel>()
-    private val displayedItems = mutableListOf<MediaModel>()
+    // مرجع لقائمة قائمة (الكل أو ألبوم) لا نسخة منها (6.2):
+    // التصفية كانت تنسخ كل العناصر مع كل تبديل ألبوم/تحميل
+    private var displayedItems: List<MediaModel> = allFetchedItems
     private val albumBuckets = mutableMapOf<String, MutableList<MediaModel>>()
+    // أسماء الألبومات مرتبة مرة عند التحميل لا مع كل فتح قائمة
+    private var sortedBucketNames: List<String> = emptyList()
     private var selectedAlbum: String = "All"
     private var currentMediaType: MediaType = MediaType.VIDEO
     private var adapter: MediaAdapter? = null
+    // حارس سباق التحميل (5.6): تبديل التبويب بسرعة كان يترك
+    // استعلام النوع السابق الأبطأ يكتب فوق نتائج النوع الحالي
+    private var loadGeneration = 0
+    // مهمة التحميل الحالية (6.8): تبديل التبويب بسرعة كان
+    // يترك استعلامات الأنواع السابقة تعمل كلها بالتوازي
+    // وتتنافس على القرص رغم إهمال نتائجها
+    private var loadJob: Job? = null
+    // ذاكرة مصغرات صغيرة (5.6): التمرير ذهاباً وإياباً كان
+    // يعيد تحميل كل مصغرة من MediaStore مع كل ربط
+    private val thumbCache = object :
+        android.util.LruCache<String, Bitmap>(8 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap) = value.byteCount
+    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions ->
-        val granted = permissions.values.any { it }
-        if (granted) {
+        if (view == null) return@registerForActivityResult
+        // إذن النوع المعروض نفسه (5.6): منح الصور وحده لا
+        // يجعل تبويب الفيديو يعمل، وكان يخفي زر المنح فوق
+        // قائمة فارغة بلا تفسير
+        if (hasRequiredPermissions()) {
             btnGrantPermission.visibility = View.GONE
             loadMedia(currentMediaType)
         } else {
             pbLoading.visibility = View.GONE
             layoutEmptyContainer.visibility = View.VISIBLE
-            tvEmptyState.text = "Permission denied. Grant access or browse folders."
+            tvEmptyState.text = "تم رفض الإذن. امنح الوصول أو تصفح المجلدات."
             btnGrantPermission.visibility = View.VISIBLE
         }
     }
@@ -126,10 +197,19 @@ class MediaPickerBottomSheet : BottomSheetDialogFragment() {
         layoutTabsContainer.visibility = if (showCategoryTabs) View.VISIBLE else View.GONE
         chipAudio.visibility = if (showAudioTab) View.VISIBLE else View.GONE
 
-        currentMediaType = initialMediaType
+        // النوع/الألبوم الحاليان ينجوان من إعادة الإنشاء (6.2)
+        currentMediaType = savedInstanceState
+            ?.getString(STATE_TYPE)?.let {
+                try { MediaType.valueOf(it) } catch (e: Exception) { null }
+            } ?: initialMediaType
+        if (!showAudioTab && currentMediaType == MediaType.AUDIO) {
+            currentMediaType = initialMediaType
+        }
+        selectedAlbum =
+            savedInstanceState?.getString(STATE_ALBUM) ?: "All"
         updateLayoutManagerForType(currentMediaType)
 
-        adapter = MediaAdapter(displayedItems) { selectedItem ->
+        adapter = MediaAdapter { selectedItem ->
             onMediaSelectedListener?.invoke(selectedItem.uri)
             dismiss()
         }
@@ -156,12 +236,21 @@ class MediaPickerBottomSheet : BottomSheetDialogFragment() {
 
         if (showCategoryTabs) {
             chipGroupFilter.setOnCheckedStateChangeListener { _, checkedIds ->
-                currentMediaType = when {
-                    checkedIds.contains(R.id.chipVideos) -> MediaType.VIDEO
-                    checkedIds.contains(R.id.chipImages) -> MediaType.IMAGE
-                    checkedIds.contains(R.id.chipAudio) -> MediaType.AUDIO
-                    else -> MediaType.VIDEO
+                // نقر الشريحة الحالية لا يلغيها ولا يقفز للفيديو (6.2)
+                val kind = MediaPickerLogic.kindForChecked(
+                    R.id.chipVideos in checkedIds,
+                    R.id.chipImages in checkedIds,
+                    R.id.chipAudio in checkedIds
+                ) ?: return@setOnCheckedStateChangeListener
+                val type = when (kind) {
+                    MediaPickerLogic.Kind.VIDEO -> MediaType.VIDEO
+                    MediaPickerLogic.Kind.IMAGE -> MediaType.IMAGE
+                    MediaPickerLogic.Kind.AUDIO -> MediaType.AUDIO
                 }
+                if (type == currentMediaType) {
+                    return@setOnCheckedStateChangeListener
+                }
+                currentMediaType = type
 
                 updateLayoutManagerForType(currentMediaType)
 
@@ -171,7 +260,9 @@ class MediaPickerBottomSheet : BottomSheetDialogFragment() {
             }
         }
 
-        tvSelectedAlbumName.text = getDefaultAlbumTitle(currentMediaType)
+        tvSelectedAlbumName.text = if (selectedAlbum == "All") {
+            getDefaultAlbumTitle(currentMediaType)
+        } else selectedAlbum
         checkPermissionsAndLoadMedia()
     }
 
@@ -181,6 +272,16 @@ class MediaPickerBottomSheet : BottomSheetDialogFragment() {
         } else {
             GridLayoutManager(requireContext(), 3)
         }
+    }
+
+    override fun onDestroyView() {
+        loadJob?.cancel()
+        loadJob = null
+        if (::rvMediaGrid.isInitialized) {
+            rvMediaGrid.adapter = null
+        }
+        adapter = null
+        super.onDestroyView()
     }
 
     override fun onStart() {
@@ -199,43 +300,46 @@ class MediaPickerBottomSheet : BottomSheetDialogFragment() {
         }
     }
 
+    private fun kindOf(type: MediaType) = when (type) {
+        MediaType.VIDEO -> MediaPickerLogic.Kind.VIDEO
+        MediaType.IMAGE -> MediaPickerLogic.Kind.IMAGE
+        MediaType.AUDIO -> MediaPickerLogic.Kind.AUDIO
+    }
+
     private fun hasRequiredPermissions(): Boolean {
         val context = context ?: return false
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val videoPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
-            val imagePerm = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
-            val audioPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_AUDIO) == PackageManager.PERMISSION_GRANTED
-            var userSelectedPerm = false
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                userSelectedPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
-            }
-            videoPerm || imagePerm || audioPerm || userSelectedPerm
-        } else {
-            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
-        }
+        val candidates = MediaPickerLogic.permissionsToRequest(
+            Build.VERSION.SDK_INT,
+            MediaPickerLogic.visibleKinds(
+                showCategoryTabs, showAudioTab, kindOf(initialMediaType)
+            ) + kindOf(currentMediaType)
+        )
+        val granted = candidates.filter {
+            ContextCompat.checkSelfPermission(context, it) ==
+                PackageManager.PERMISSION_GRANTED
+        }.toSet()
+        return MediaPickerLogic.hasPermissionFor(
+            Build.VERSION.SDK_INT, kindOf(currentMediaType), granted
+        )
     }
 
     private fun requestStoragePermissions() {
-        val permissionsToRequest = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            permissionsToRequest.add(Manifest.permission.READ_MEDIA_VIDEO)
-            permissionsToRequest.add(Manifest.permission.READ_MEDIA_IMAGES)
-            permissionsToRequest.add(Manifest.permission.READ_MEDIA_AUDIO)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                permissionsToRequest.add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
-            }
-        } else {
-            permissionsToRequest.add(Manifest.permission.READ_EXTERNAL_STORAGE)
-        }
-
-        permissionLauncher.launch(permissionsToRequest.toTypedArray())
+        // للأنواع الظاهرة فقط (5.6): الرئيسية بلا تبويب صوت
+        // فلا يُطلب إذن الصوت أصلاً
+        val permissions = MediaPickerLogic.permissionsToRequest(
+            Build.VERSION.SDK_INT,
+            MediaPickerLogic.visibleKinds(
+                showCategoryTabs, showAudioTab, kindOf(initialMediaType)
+            )
+        )
+        permissionLauncher.launch(permissions.toTypedArray())
     }
 
     private fun getDefaultAlbumTitle(type: MediaType): String {
         return when (type) {
-            MediaType.VIDEO -> "All Videos"
-            MediaType.IMAGE -> "All Photos"
-            MediaType.AUDIO -> "All Audio"
+            MediaType.VIDEO -> "كل الفيديوهات"
+            MediaType.IMAGE -> "كل الصور"
+            MediaType.AUDIO -> "كل الصوتيات"
         }
     }
 
@@ -243,24 +347,25 @@ class MediaPickerBottomSheet : BottomSheetDialogFragment() {
         val popup = PopupMenu(requireContext(), anchorView)
         popup.menu.add(0, 0, 0, getDefaultAlbumTitle(currentMediaType))
 
-        val bucketNames = albumBuckets.keys.sorted()
+        val bucketNames = sortedBucketNames
         bucketNames.forEachIndexed { index, bucketName ->
             val count = albumBuckets[bucketName]?.size ?: 0
             popup.menu.add(1, index + 1, index + 1, "$bucketName ($count)")
         }
 
         popup.setOnMenuItemClickListener { menuItem ->
-            if (menuItem.itemId == 0) {
-                selectedAlbum = "All"
-                tvSelectedAlbumName.text = getDefaultAlbumTitle(currentMediaType)
-                filterDisplayedItemsByAlbum("All")
-            } else {
-                val bucketName = bucketNames.getOrNull(menuItem.itemId - 1)
-                if (bucketName != null) {
-                    selectedAlbum = bucketName
-                    tvSelectedAlbumName.text = bucketName
-                    filterDisplayedItemsByAlbum(bucketName)
-                }
+            val chosen = if (menuItem.itemId == 0) "All"
+                else bucketNames.getOrNull(menuItem.itemId - 1)
+            // الألبوم الحالي نفسه: بلا إعادة رسم الشبكة
+            // وتصفير تمريرها (6.8)
+            if (chosen != null && MediaPickerLogic
+                    .albumChanged(selectedAlbum, chosen)
+            ) {
+                selectedAlbum = chosen
+                tvSelectedAlbumName.text = if (chosen == "All") {
+                    getDefaultAlbumTitle(currentMediaType)
+                } else chosen
+                filterDisplayedItemsByAlbum(chosen)
             }
             true
         }
@@ -268,36 +373,37 @@ class MediaPickerBottomSheet : BottomSheetDialogFragment() {
     }
 
     private fun filterDisplayedItemsByAlbum(album: String) {
-        displayedItems.clear()
-        if (album == "All") {
-            displayedItems.addAll(allFetchedItems)
-        } else {
-            val bucketList = albumBuckets[album]
-            if (bucketList != null) {
-                displayedItems.addAll(bucketList)
-            }
-        }
+        displayedItems = if (album == "All") allFetchedItems
+            else albumBuckets[album] ?: emptyList()
         adapter?.notifyDataSetChanged()
 
         if (displayedItems.isEmpty()) {
             layoutEmptyContainer.visibility = View.VISIBLE
-            tvEmptyState.text = "No media files found."
+            tvEmptyState.text = "لا توجد ملفات وسائط."
         } else {
             layoutEmptyContainer.visibility = View.GONE
         }
     }
 
     private fun loadMedia(type: MediaType) {
+        loadJob?.cancel()
+        val generation = ++loadGeneration
         pbLoading.visibility = View.VISIBLE
         layoutEmptyContainer.visibility = View.GONE
         allFetchedItems.clear()
-        displayedItems.clear()
+        displayedItems = allFetchedItems
         albumBuckets.clear()
+        sortedBucketNames = emptyList()
         adapter?.notifyDataSetChanged()
 
-        lifecycleScope.launch(Dispatchers.IO) {
-            val items = queryMediaStoreMedia(type)
+        loadJob = viewLifecycleOwner.lifecycleScope
+            .launch(Dispatchers.IO) {
+            val items = queryMediaStoreMedia(type) {
+                generation != loadGeneration
+            }
             withContext(Dispatchers.Main) {
+                // نتيجة استعلام تجاوزه تبديل تبويب أحدث تُهمل
+                if (generation != loadGeneration) return@withContext
                 pbLoading.visibility = View.GONE
                 allFetchedItems.addAll(items)
 
@@ -306,13 +412,25 @@ class MediaPickerBottomSheet : BottomSheetDialogFragment() {
                     val bucketList = albumBuckets.getOrPut(bucket) { mutableListOf() }
                     bucketList.add(item)
                 }
-
+                sortedBucketNames = albumBuckets.keys.sorted()
+                // ألبوم مستعاد اختفى (حُذفت ملفاته) يعود للكل
+                // بدل قائمة فارغة بعنوان ألبوم غير موجود (6.2)
+                val restored = MediaPickerLogic.restoredAlbum(
+                    selectedAlbum, albumBuckets.keys
+                )
+                if (restored != selectedAlbum) {
+                    selectedAlbum = restored
+                    tvSelectedAlbumName.text =
+                        getDefaultAlbumTitle(currentMediaType)
+                }
                 filterDisplayedItemsByAlbum(selectedAlbum)
             }
         }
     }
 
-    private fun queryMediaStoreMedia(type: MediaType): List<MediaModel> {
+    private fun queryMediaStoreMedia(
+        type: MediaType, isStale: () -> Boolean = { false }
+    ): List<MediaModel> {
         val context = context ?: return emptyList()
         val result = mutableListOf<MediaModel>()
         val contentResolver = context.contentResolver
@@ -359,13 +477,19 @@ class MediaPickerBottomSheet : BottomSheetDialogFragment() {
                 val bucketColumn = if (type != MediaType.AUDIO) cursor.getColumnIndex(MediaStore.Video.Media.BUCKET_DISPLAY_NAME) else cursor.getColumnIndex(MediaStore.Audio.Media.ALBUM)
                 val artistColumn = if (type == MediaType.AUDIO) cursor.getColumnIndex(MediaStore.Audio.Media.ARTIST) else -1
 
+                var rows = 0
                 while (cursor.moveToNext()) {
+                    // استعلام تجاوزه تبديل أحدث يتوقف فعلاً
+                    // لا يكمل مسح المكتبة كلها (6.8)
+                    if (++rows % 256 == 0 && isStale()) {
+                        return result
+                    }
                     val id = cursor.getLong(idColumn)
                     val name = cursor.getString(nameColumn) ?: "Media"
                     val dateAdded = cursor.getLong(dateColumn)
                     val duration = if (durationColumn != -1 && !cursor.isNull(durationColumn)) cursor.getLong(durationColumn) else 0L
-                    val bucketName = if (bucketColumn != -1 && !cursor.isNull(bucketColumn)) cursor.getString(bucketColumn) ?: "All Audio" else "All"
-                    val artistName = if (artistColumn != -1 && !cursor.isNull(artistColumn)) cursor.getString(artistColumn) ?: "Unknown Artist" else "Unknown Artist"
+                    val bucketName = if (bucketColumn != -1 && !cursor.isNull(bucketColumn)) cursor.getString(bucketColumn) ?: "كل الصوتيات" else "All"
+                    val artistName = if (artistColumn != -1 && !cursor.isNull(artistColumn)) cursor.getString(artistColumn) ?: "فنان غير معروف" else "فنان غير معروف"
                     val uri = ContentUris.withAppendedId(contentUri, id)
 
                     result.add(
@@ -386,14 +510,24 @@ class MediaPickerBottomSheet : BottomSheetDialogFragment() {
             android.util.Log.e("MediaPicker", "Error querying MediaStore for $type", e)
         }
 
-        if (result.isEmpty()) {
-            scanPublicFolderFallback(type, result)
+        if (result.isEmpty() && !isStale()) {
+            scanPublicFolderFallback(type, result, isStale)
         }
 
         return result
     }
 
-    private fun scanPublicFolderFallback(type: MediaType, result: MutableList<MediaModel>) {
+    /**
+     * فحص مجلدات عامة عند فراغ MediaStore فقط، بسقف صريح
+     * (6.2): كان يستخرج مدة كل ملف بمسترجع وسائط بلا حد
+     * فيعلق مؤشر التحميل دقائق في مجلد تنزيلات مزدحم.
+     * تُجمع الأسماء أولاً (رخيص)، الأحدث أولاً، وتُستخرج
+     * مدة أول 300 فقط؛ الباقي متاح بمنتقي النظام.
+     */
+    private fun scanPublicFolderFallback(
+        type: MediaType, result: MutableList<MediaModel>,
+        isStale: () -> Boolean = { false }
+    ) {
         try {
             val targetDirs = listOf(
                 Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
@@ -402,56 +536,56 @@ class MediaPickerBottomSheet : BottomSheetDialogFragment() {
                 Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
                 Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
             )
-
+            val candidates = mutableListOf<Pair<File, String>>()
             for (dir in targetDirs) {
                 if (dir.exists() && dir.isDirectory) {
-                    scanDirFiles(dir, type, result, maxDepth = 2)
+                    scanDirFiles(dir, type, candidates, maxDepth = 2)
                 }
+                if (candidates.size >= MAX_FALLBACK_CANDIDATES) break
+            }
+            candidates.sortByDescending { it.first.lastModified() }
+            for ((file, bucket) in candidates.take(MAX_FALLBACK_ITEMS)) {
+                if (isStale()) return
+                result.add(
+                    MediaModel(
+                        id = file.hashCode().toLong(),
+                        uri = Uri.fromFile(file),
+                        displayName = file.name,
+                        durationMs = if (type == MediaType.IMAGE) 0L
+                            else extractMediaDuration(file),
+                        type = type,
+                        dateAdded = file.lastModified() / 1000,
+                        bucketName = bucket,
+                        localFile = file
+                    )
+                )
             }
         } catch (e: Exception) {
             android.util.Log.e("MediaPicker", "Error in public folder fallback scan", e)
         }
     }
 
-    private fun scanDirFiles(dir: File, type: MediaType, result: MutableList<MediaModel>, maxDepth: Int) {
-        if (maxDepth <= 0) return
+    private fun scanDirFiles(
+        dir: File, type: MediaType,
+        result: MutableList<Pair<File, String>>, maxDepth: Int
+    ) {
+        if (maxDepth <= 0 ||
+            result.size >= MAX_FALLBACK_CANDIDATES
+        ) return
         val files = try { dir.listFiles() } catch (e: Exception) { null } ?: return
-
         for (file in files) {
+            if (result.size >= MAX_FALLBACK_CANDIDATES) return
             if (file.name.startsWith(".")) continue
             if (file.isDirectory) {
                 scanDirFiles(file, type, result, maxDepth - 1)
             } else {
                 val ext = file.extension.lowercase(Locale.getDefault())
-                val isVideo = ext in listOf("mp4", "mkv", "mov", "avi", "3gp", "webm")
-                val isImage = ext in listOf("jpg", "jpeg", "png", "webp", "gif", "bmp")
-                val isAudio = ext in listOf("mp3", "wav", "m4a", "aac", "ogg", "flac")
-
                 val matches = when (type) {
-                    MediaType.VIDEO -> isVideo
-                    MediaType.IMAGE -> isImage
-                    MediaType.AUDIO -> isAudio
+                    MediaType.VIDEO -> ext in VIDEO_EXTS
+                    MediaType.IMAGE -> ext in IMAGE_EXTS
+                    MediaType.AUDIO -> ext in AUDIO_EXTS
                 }
-
-                if (matches) {
-                    var durationMs = 0L
-                    if (isVideo || isAudio) {
-                        durationMs = extractMediaDuration(file)
-                    }
-
-                    result.add(
-                        MediaModel(
-                            id = file.hashCode().toLong(),
-                            uri = Uri.fromFile(file),
-                            displayName = file.name,
-                            durationMs = durationMs,
-                            type = type,
-                            dateAdded = file.lastModified() / 1000,
-                            bucketName = dir.name,
-                            localFile = file
-                        )
-                    )
-                }
+                if (matches) result.add(file to dir.name)
             }
         }
     }
@@ -460,19 +594,20 @@ class MediaPickerBottomSheet : BottomSheetDialogFragment() {
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(file.absolutePath)
-            val durStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-            retriever.release()
-            durStr?.toLongOrNull() ?: 0L
+            retriever.extractMetadata(
+                MediaMetadataRetriever.METADATA_KEY_DURATION
+            )?.toLongOrNull() ?: 0L
         } catch (e: Exception) {
-            try { retriever.release() } catch (_: Exception) {}
             0L
+        } finally {
+            try { retriever.release() } catch (_: Exception) { }
         }
     }
 
     private inner class MediaAdapter(
-        private val items: List<MediaModel>,
         private val onItemClick: (MediaModel) -> Unit
     ) : RecyclerView.Adapter<MediaViewHolder>() {
+        private val items: List<MediaModel> get() = displayedItems
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): MediaViewHolder {
             val view = LayoutInflater.from(parent.context).inflate(R.layout.item_media_picker_thumbnail, parent, false)
@@ -485,6 +620,11 @@ class MediaPickerBottomSheet : BottomSheetDialogFragment() {
         }
 
         override fun getItemCount(): Int = items.size
+
+        override fun onViewRecycled(holder: MediaViewHolder) {
+            holder.cancelLoad()
+            super.onViewRecycled(holder)
+        }
     }
 
     private inner class MediaViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
@@ -498,8 +638,20 @@ class MediaPickerBottomSheet : BottomSheetDialogFragment() {
         val tvAudioSubTitle: TextView = itemView.findViewById(R.id.tvAudioSubTitle)
         val tvAudioDuration: TextView = itemView.findViewById(R.id.tvAudioDuration)
 
+        private var loadJob: Job? = null
+
+        fun cancelLoad() {
+            loadJob?.cancel()
+            loadJob = null
+        }
+
         fun bind(item: MediaModel, onItemClick: (MediaModel) -> Unit) {
-            itemView.tag = item.id
+            // إلغاء تحميل الربط السابق (5.6): التمرير السريع
+            // كان يكدّس مئات تحميلات مصغرات لعناصر غادرت الشاشة،
+            // والوسم بالرابط لا الرقم فلا تصادم فيديو/صورة
+            cancelLoad()
+            val key = MediaPickerLogic.thumbKey(kindOf(item.type), item.uri.toString())
+            itemView.tag = key
 
             if (item.type == MediaType.AUDIO) {
                 layoutGridContainer.visibility = View.GONE
@@ -510,22 +662,30 @@ class MediaPickerBottomSheet : BottomSheetDialogFragment() {
                 tvAudioSubTitle.text = subText
                 tvAudioDuration.text = formatDuration(item.durationMs)
 
-                lifecycleScope.launch(Dispatchers.IO) {
+                val cachedArt = thumbCache.get(key)
+                if (cachedArt != null) {
+                    ivAudioCover.setImageBitmap(cachedArt)
+                    ivAudioCover.setPadding(0, 0, 0, 0)
+                    ivAudioCover.clearColorFilter()
+                } else {
+                    // غلاف العنصر السابق لا يبقى على صف
+                    // معاد استخدامه أثناء التحميل (6.8)
+                    showAudioPlaceholder()
+                    loadJob = viewLifecycleOwner.lifecycleScope
+                        .launch(Dispatchers.IO) {
                     val albumArt = loadAudioAlbumArt(item)
+                    if (albumArt != null) thumbCache.put(key, albumArt)
                     withContext(Dispatchers.Main) {
-                        if (itemView.tag == item.id) {
+                        if (itemView.tag == key) {
                             if (albumArt != null) {
                                 ivAudioCover.setImageBitmap(albumArt)
                                 ivAudioCover.setPadding(0, 0, 0, 0)
                                 ivAudioCover.clearColorFilter()
                             } else {
-                                ivAudioCover.setImageResource(R.drawable.ic_audio_24)
-                                val density = itemView.context.resources.displayMetrics.density
-                                val pad = (10 * density).toInt()
-                                ivAudioCover.setPadding(pad, pad, pad, pad)
-                                ivAudioCover.setColorFilter(android.graphics.Color.WHITE)
+                                showAudioPlaceholder()
                             }
                         }
+                    }
                     }
                 }
             } else {
@@ -541,10 +701,14 @@ class MediaPickerBottomSheet : BottomSheetDialogFragment() {
                     tvDuration.visibility = View.GONE
                 }
 
-                lifecycleScope.launch(Dispatchers.IO) {
+                val cached = thumbCache.get(key)
+                if (cached != null) {
+                    ivThumbnail.setImageBitmap(cached)
+                } else loadJob = viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
                     val bitmap = loadThumbnail(item)
+                    if (bitmap != null) thumbCache.put(key, bitmap)
                     withContext(Dispatchers.Main) {
-                        if (itemView.tag == item.id) {
+                        if (itemView.tag == key) {
                             if (bitmap != null) {
                                 ivThumbnail.setImageBitmap(bitmap)
                             } else {
@@ -561,22 +725,50 @@ class MediaPickerBottomSheet : BottomSheetDialogFragment() {
             }
         }
 
+        private fun showAudioPlaceholder() {
+            ivAudioCover.setImageResource(R.drawable.ic_audio_24)
+            val density =
+                itemView.context.resources.displayMetrics.density
+            val pad = (10 * density).toInt()
+            ivAudioCover.setPadding(pad, pad, pad, pad)
+            ivAudioCover.setColorFilter(
+                android.graphics.Color.WHITE
+            )
+        }
+
         private fun loadAudioAlbumArt(item: MediaModel): Bitmap? {
             val context = itemView.context ?: return null
+            val retriever = MediaMetadataRetriever()
             return try {
-                val retriever = MediaMetadataRetriever()
                 if (item.localFile != null) {
                     retriever.setDataSource(item.localFile.absolutePath)
                 } else {
                     retriever.setDataSource(context, item.uri)
                 }
                 val artBytes = retriever.embeddedPicture
-                retriever.release()
                 if (artBytes != null) {
-                    BitmapFactory.decodeByteArray(artBytes, 0, artBytes.size)
+                    // غلاف مضمّن قد يكون بميغابايتات: يُفكّ
+                    // مصغراً لحد العرض لا بحجمه الكامل (5.6)
+                    val bounds = BitmapFactory.Options()
+                        .apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(
+                        artBytes, 0, artBytes.size, bounds
+                    )
+                    var sample = 1
+                    while (bounds.outWidth / (sample * 2) >= 300 &&
+                        bounds.outHeight / (sample * 2) >= 300
+                    ) sample *= 2
+                    BitmapFactory.decodeByteArray(
+                        artBytes, 0, artBytes.size,
+                        BitmapFactory.Options().apply { inSampleSize = sample }
+                    )
                 } else null
             } catch (e: Exception) {
                 null
+            } finally {
+                // تحرير حتى عند فشل القراءة (6.8): كان
+                // يسرّب المسترجع الأصلي مع كل غلاف تالف
+                try { retriever.release() } catch (_: Exception) { }
             }
         }
 
@@ -588,10 +780,15 @@ class MediaPickerBottomSheet : BottomSheetDialogFragment() {
                         context.contentResolver.loadThumbnail(item.uri, Size(300, 300), null)
                     } else {
                         val retriever = MediaMetadataRetriever()
-                        retriever.setDataSource(item.localFile.absolutePath)
-                        val frame = retriever.frameAtTime
-                        retriever.release()
-                        frame
+                        try {
+                            retriever.setDataSource(
+                                item.localFile.absolutePath
+                            )
+                            retriever.frameAtTime
+                        } finally {
+                            try { retriever.release() }
+                            catch (_: Exception) { }
+                        }
                     }
                 } else {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -612,11 +809,7 @@ class MediaPickerBottomSheet : BottomSheetDialogFragment() {
             }
         }
 
-        private fun formatDuration(durationMs: Long): String {
-            val totalSeconds = durationMs / 1000
-            val minutes = totalSeconds / 60
-            val seconds = totalSeconds % 60
-            return String.format(Locale.getDefault(), "%02d:%02d", minutes, seconds)
-        }
+        private fun formatDuration(durationMs: Long): String =
+            MediaPickerLogic.formatDuration(durationMs)
     }
 }
