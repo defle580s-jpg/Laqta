@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="str_loop">Ciclo</string>
-    <string name="app_name">LibreCuts</string>
+    <string name="app_name">لقطة</string>
     <string name="trim">Taglio</string>
     <string name="split">Dividi</string>
     <string name="export">Esportazione</string>
@@ -18,7 +18,7 @@
     <string name="str_low_quality_fastest">Bassa Qualità (Più Veloce)</string>
     <string name="str_smallest_file_size_fastest_exp">Dimensione file minima, esportazione più rapida</string>
     <string name="str_export_location">Percorso di Esportazione</string>
-    <string name="str_downloads_librecuts">Downloads/LibreCuts</string>
+    <string name="str_downloads_librecuts">Downloads/Laqta</string>
     <string name="str_preview">ANTEPRIMA</string>
     <string name="str_0_00_0_00">0:00 / 0:00</string>
     <string name="str_timeline_empty">Timeline Vuota</string>
@@ -82,7 +82,7 @@
     <string name="str_settings">Impostazioni</string>
     <string name="str_general">Generale</string>
     <string name="str_export_folder">Cartella di Esportazione</string>
-    <string name="str_default_movies_librecuts">Predefinita (Movies/LibreCuts)</string>
+    <string name="str_default_movies_librecuts">Predefinita (Movies/Laqta)</string>
     <string name="str_check_for_updates">Controlla Aggiornamenti</string>
     <string name="str_manually_check_for_the_latest">Verifica manualmente l\'ultima versione</string>
     <string name="str_v1_0_beta4">v1.0-beta5</string>
@@ -152,7 +152,7 @@
     <string name="str_audio_export_folder">Cartella di Esportazione dell\'Audio</string>
     <string name="str_snapshot_export_folder">Cartella di Esportazione delle Istantanee</string>
     <string name="str_default_music_librecuts">Predefinito (Musica/LibreCuts)</string>
-    <string name="str_default_pictures_librecuts">Predefinito (Pictures/LibreCuts)</string>
+    <string name="str_default_pictures_librecuts">Predefinito (Pictures/Laqta)</string>
     <string name="str_app_language">Lingua dell\'App</string>
     <string name="str_system_default">Predefinita di Sistema</string>
     <string name="str_opacity">Opacità</string>

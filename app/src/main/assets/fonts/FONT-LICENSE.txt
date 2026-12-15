@@ -1,0 +1,5 @@
+Cairo font — Copyright The Cairo Project Authors.
+Licensed under the SIL Open Font License, Version 1.1.
+Roboto-Regular.ttf — Copyright Google, Apache License 2.0.
+Tajawal-Regular.ttf — Copyright 2018 Boutros International. Licensed under the SIL Open Font License, Version 1.1. Source: https://raw.githubusercontent.com/google/fonts/main/ofl/tajawal/Tajawal-Regular.ttf (google/fonts official repository; license: ofl/tajawal/OFL.txt in the same repository).
+Almarai-Regular.ttf — Copyright 2019 The Almarai Project Authors. Licensed under the SIL Open Font License, Version 1.1. Source: https://raw.githubusercontent.com/google/fonts/main/ofl/almarai/Almarai-Regular.ttf (google/fonts official repository; license: ofl/almarai/OFL.txt in the same repository).
