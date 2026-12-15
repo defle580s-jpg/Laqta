@@ -17,15 +17,28 @@ object AudioWaveformExtractor {
      * @param targetSamples The number of data points (amplitudes) to generate (e.g. 500 for a detailed wave).
      * @return A FloatArray of normalized amplitudes (0.0 to 1.0), or null if extraction failed.
      */
+    private val cache = mutableMapOf<String, FloatArray>()
+
+    /** نفس الاستخراج لكن بمدخل FFmpeg جاهز (مسار ملف أو SAF parameter) مع تخزين مؤقت. */
+    suspend fun extractWaveformFromInput(
+        context: Context, ffmpegInput: String, cacheKey: String, targetSamples: Int = 600
+    ): FloatArray? {
+        cache[cacheKey]?.let { return it }
+        val result = extractWaveform(context, ffmpegInput, targetSamples)
+        if (result != null) cache[cacheKey] = result
+        return result
+    }
+
     suspend fun extractWaveform(context: Context, videoPath: String, targetSamples: Int = 300): FloatArray? = withContext(Dispatchers.IO) {
-        val pcmFile = File(context.cacheDir, "temp_waveform_${System.currentTimeMillis()}.pcm")
+        val pcmFile = File(context.cacheDir, "temp_waveform_${System.nanoTime()}.pcm")
         
         try {
             // Extract audio as 16-bit PCM at a low sample rate (8000Hz is plenty for visualization)
             // -vn ignores video, -ac 1 means mono, -ar 8000 means 8000Hz, -f s16le means signed 16-bit little endian
-            val command = "-y -i \"$videoPath\" -vn -ac 1 -ar 8000 -f s16le \"${pcmFile.absolutePath}\""
-            
-            val session = FFmpegKit.execute(command)
+            val session = FFmpegKit.executeWithArguments(
+                arrayOf("-y", "-i", videoPath, "-vn", "-ac", "1", "-ar", "8000",
+                    "-f", "s16le", pcmFile.absolutePath)
+            )
             if (!session.returnCode.isValueSuccess) {
                 Log.e("AudioWaveformExtractor", "FFmpeg failed to extract PCM: ${session.failStackTrace}")
                 return@withContext null
